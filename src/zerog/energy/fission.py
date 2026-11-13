@@ -190,6 +190,8 @@ def chi_nodes(spectrum, top, bottom, cap=None):
 def _merge(energies):
     """Descending energies with any within MERGE (relative) of a kept neighbour dropped."""
     energies = np.unique(energies)[::-1]
+    if energies.shape[0] == 0:
+        return energies
     keep = [energies[0]]
     for e in energies[1:]:
         if keep[-1] - e > MERGE * keep[-1]:

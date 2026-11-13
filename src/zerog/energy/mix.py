@@ -1,8 +1,11 @@
-"""An infinite homogeneous mix at one library temperature, assembled for the energy subproblem.
+"""Mixes and problems assembled for the energy subproblem.
 
-This is what studies 03 and 04 run: the grid, each nuclide's curves, inelastic, thermal and fission
-kernels, and the operators, from a composition. Densities here are the physical ones; the
-subproblem takes effective densities per term separately.
+A mix is one infinite homogeneous material at one library temperature; a problem is several
+materials, each at its own temperature, on one union grid, as Phase 2's 1D reference takes them.
+
+Each holds the grid, each term's curves, inelastic, thermal and fission kernels, and the
+operators, from a composition. Densities here are the physical ones; the subproblem takes
+effective densities per term separately.
 """
 
 from dataclasses import dataclass, field, replace
@@ -90,25 +93,119 @@ def build_mix(
     tolerance) or None, is passed to build_operators: the truncated Legendre form of the
     anisotropic windows, an approximation, where each nuclide's tables allow it.
     """
-    names = list(densities)
-    density = np.array([densities[n] for n in names], dtype=float)
+    problem = build_problem(
+        {"mix": (label, densities)},
+        energy_min=energy_min,
+        sab=sab,
+        rtol=rtol,
+        subdivide=subdivide,
+        curves=curves,
+        required=required,
+        light=light,
+        cache=cache,
+        atol=atol,
+        bands=bands,
+        orders=orders,
+        angle_tolerance=angle_tolerance,
+        legendre=legendre,
+    )
+    return Mix(
+        [name for name, _ in problem.keys],
+        label,
+        problem.composition[0],
+        problem.energy,
+        problem.coarse,
+        problem.top,
+        problem.energy_min,
+        problem.terms,
+        problem.thermal,
+        problem.ops,
+        problem.fission,
+    )
+
+
+@dataclass(frozen=True)
+class Problem:
+    """Several materials on one grid. Term t is the nuclide keys[t][0] at the library temperature
+    label keys[t][1]; composition[m, t] is material m's density of it, in atoms/b-cm."""
+
+    keys: list
+    materials: list
+    composition: np.ndarray
+    energy: np.ndarray
+    coarse: np.ndarray
+    top: float
+    energy_min: float
+    terms: list
+    thermal: list  # ThermalTerm or None per term
+    ops: object
+    fission: object
+    timings: dict = field(default_factory=dict)
+
+    def material(self, name):
+        """A material's densities by term."""
+        return self.composition[self.materials.index(name)]
+
+    def fission_xs(self, t):
+        """Term t's fission cross section on the grid, partial reactions included."""
+        data = read_reactions(*self.keys[t])
+        selected = data.xs[np.isin(data.mt, (MT_FISSION, *MT_PARTIAL_FISSION))].sum(axis=0)
+        return interpolate(self.energy, data.energy, selected)
+
+
+def build_problem(
+    materials,
+    energy_min=None,
+    sab=None,
+    rtol=1e-3,
+    subdivide=1,
+    curves="all",
+    required=(),
+    light=None,
+    cache=None,
+    atol=1e-8,
+    bands=0,
+    orders=0,
+    angle_tolerance=ANGLE_TOLERANCE,
+    legendre=None,
+):
+    """Assemble materials {material: (label, {name: atoms/b-cm})} on one union grid.
+
+    Each distinct (nuclide, label) is one term, in order of first appearance, so a nuclide at two
+    temperatures is two terms. sab maps a nuclide to its S(alpha, beta) table, taken at each of its
+    terms' labels. The other arguments are as for build_mix. The macroscopic grid (curves =
+    "macroscopic") holds one composition only, so it takes a single material.
+    """
+    keys, rows = [], []
+    for label, densities in materials.values():
+        row = {}
+        for name, value in densities.items():
+            key = (name, label)
+            if key not in keys:
+                keys.append(key)
+            row[key] = row.get(key, 0.0) + float(value)
+        rows.append(row)
+    composition = np.array([[row.get(k, 0.0) for k in keys] for row in rows])
+    if curves == "macroscopic" and len(rows) > 1:
+        raise ValueError("a macroscopic grid holds one composition: give one material")
     energy_min = LIBRARY_BOTTOM if energy_min is None else energy_min
     sab = sab or {}
-    nuclides = [(n, label) for n in names]
-    top = data_top(nuclides)
-    specs = [thermal_spec(n, label, sab.get(n), light if awr(n) <= 1.0 else None) for n in names]
+    top = data_top(keys)
+    specs = [
+        thermal_spec(n, label, sab.get(n), light if awr(n) <= 1.0 else None) for n, label in keys
+    ]
     specs = [s if energy_min < s.free_top else None for s in specs]
     thermal = [s for s in specs if s is not None]
     needed = np.concatenate(
         [
-            fission_nodes(nuclides, top, energy_min),
+            fission_nodes(keys, top, energy_min),
             np.asarray(required, dtype=float),
             *[thermal_required(s, energy_min) for s in thermal],
-            urr_required(nuclides) if bands else np.empty(0),
+            urr_required(keys) if bands else np.empty(0),
         ]
     )
     energy, coarse = transport_grid(
-        nuclides,
+        keys,
         rtol,
         atol,
         top,
@@ -117,19 +214,21 @@ def build_mix(
         required=needed[(needed > energy_min) & (needed < top)],
         thermal=thermal_grid_settings(thermal) if thermal else None,
         curves=curves,
-        densities=density,
+        densities=composition[0] if curves == "macroscopic" else None,
     )
-    terms = [load_term(n, label, energy) for n in names]
+    terms = [load_term(n, label, energy) for n, label in keys]
     terms = [
         t if s is None else apply_thermal(t, s, energy) for t, s in zip(terms, specs, strict=True)
     ]
     terms = [replace(t, angle=thin_angle(t.angle, angle_tolerance)) for t in terms]
     # Order rows first, while the process is small: forked workers copy what they touch.
+    names = [n for n, _ in keys]
     order_rows = _order_rows(names, terms, energy, coarse, orders) if orders else None
-    kernels = build_inelastic([(n, label, awr(n)) for n in names], energy, coarse, cache=cache)
+    inelastic = [(n, label, awr(n)) for n, label in keys]
+    kernels = build_inelastic(inelastic, energy, coarse, cache=cache)
     if thermal:
         kernels = build_thermal(specs, energy, kernels, cache=cache)
-    fission = build_fission(nuclides, energy, coarse, top)
+    fission = build_fission(keys, energy, coarse, top)
     ops = build_operators(
         energy,
         np.array([t.total for t in terms]),
@@ -137,11 +236,23 @@ def build_mix(
         [t.alpha for t in terms],
         [t.angle for t in terms],
         kernels,
-        build_urr(nuclides, energy, bands) if bands else None,
+        build_urr(keys, energy, bands) if bands else None,
         order_rows,
         legendre,
     )
-    return Mix(names, label, density, energy, coarse, top, energy_min, terms, specs, ops, fission)
+    return Problem(
+        keys,
+        list(materials),
+        composition,
+        energy,
+        coarse,
+        top,
+        energy_min,
+        terms,
+        specs,
+        ops,
+        fission,
+    )
 
 
 def _one_term_rows(term, a, energy, coarse, orders):
