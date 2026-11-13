@@ -159,3 +159,12 @@ def test_mixed_pure_scatterer_rings_hold_f_at_one():
     solution = solve_fixed(ops, space, d_removal, d_scatter, source, psi=psi)
     np.testing.assert_allclose(solution.flux[:, 0], 1.0, rtol=1e-11)
     np.testing.assert_allclose(psi, 1.0, rtol=1e-11)  # psi~ = 4 pi psi is the isotropic phi
+
+
+def test_orders_without_extended_operators_are_refused():
+    energy = grid(seed=17)
+    alpha, removal, scatter = two_terms(energy)
+    ops = build_operators(energy, removal, scatter, alpha)
+    space, d_removal, d_scatter = slab_space(np.array([[0.05, 0.02]]), np.array([0.5]), orders=1)
+    with pytest.raises(ValueError, match="extended"):
+        solve_fixed(ops, space, d_removal, d_scatter, np.ones((1, energy.shape[0])))

@@ -125,8 +125,6 @@ def solve_fixed(
     ops must be the extended operators if space holds orders above zero."""
     if space.flux_orders > 1 and ops.extended is not None:
         ops = ops.extended
-    if ops.urr.terms.shape[0] and space.n_cells > 1:
-        raise ValueError("probability tables need one cell (decision 011): build without bands")
     flux, diagonal, count, used, _, converged, emission = sweeps(
         ops, space, d_removal, d_scatter, 0.0, source, anisotropy, initial, psi=psi
     )
@@ -164,7 +162,7 @@ def solve_k_space(
     d_removal,
     d_scatter,
     composition,
-    volume,
+    volume=None,
     anisotropy="separable",
     sweeps_per_iteration=1,
     psi=None,
@@ -174,12 +172,14 @@ def solve_k_space(
     k, the source shape and the sweep have all converged.
 
     composition (cells, terms) holds the physical densities that produce fission neutrons, and
-    volume (cells) the cells' volumes (widths for a slab). The flux is normalized so that it
-    produces one fission neutron over all cells.
+    volume (cells) the cells' volumes, by default the space's (widths for a slab, ring areas for a
+    cylinder). The flux is normalized so that it produces one fission neutron over all cells.
     """
     base = ops
     composition = np.asarray(composition, dtype=float)
-    volume = np.asarray(volume, dtype=float)
+    volume = np.asarray(space.dx if volume is None else volume, dtype=float)
+    if volume.shape != (space.n_cells,):
+        raise ValueError(f"volume must hold {space.n_cells} cells")
     n = base.energy.shape[0]
     flux = np.ones((space.n_cells, space.flux_orders, n))
     produced = production(base, fission, composition, volume, flux).sum()

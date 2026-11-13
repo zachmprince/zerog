@@ -119,3 +119,14 @@ def test_odd_source_moment_drives_the_current():
     moments, _, _ = solve(sigma, np.zeros(n), np.ones(n), dx, 16, VACUUM, VACUUM, s=s, orders=1)
     assert moments[1, n // 2] == pytest.approx(0.6, rel=1e-8)
     assert moments[0, n // 2] == pytest.approx(1.0, rel=1e-8)
+
+
+def test_a_void_cell_passes_flux_and_balance_still_closes():
+    # Reflected at both ends, nothing leaks: absorption equals the source, with a void gap.
+    sigma = np.array([1.0, 0.0, 2.0, 0.5])
+    own = np.array([0.3, 0.0, 0.5, 0.1])
+    s0 = np.array([1.0, 0.0, 0.5, 2.0])
+    dx = np.array([0.3, 0.1, 0.4, 0.2])
+    moments, psi, _ = solve(sigma, own, s0, dx, 16, REFLECTIVE, REFLECTIVE)
+    assert np.all(np.isfinite(psi))
+    assert ((sigma - own) * moments[0] * dx).sum() == pytest.approx((s0 * dx).sum(), rel=1e-11)

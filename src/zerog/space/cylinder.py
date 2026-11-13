@@ -27,6 +27,7 @@ VACUUM = 0
 WHITE = 1
 NODE_TOLERANCE = 1e-13
 NODE_ITERATIONS = 1000
+THIN = 1e-10  # optical length below which a segment is void (tau -> 0 limit)
 
 
 def tracks(radii, per_ring=4, polar=4):
@@ -91,18 +92,21 @@ def node_solve(
     phi = guess
     if np.all(phi == 0.0):
         for i in range(n):
-            phi[i] = s0[i] / (sigma[i] - own[i])
+            removal = sigma[i] - own[i]
+            phi[i] = s0[i] / removal if removal > 0.0 else 0.0
     q = np.zeros(n)
     sin = np.sqrt(1.0 - mu * mu)
     n_seg = seg_ring.shape[0]
     # Each segment's optical length and 1 - its transmission, the same at every iteration.
     optical = np.zeros((n_polar, n_seg))
     absorbed = np.zeros((n_polar, n_seg))
+    path = np.zeros((n_polar, n_seg))
     transmit = np.ones((n_polar, n_tracks))
     for p in range(n_polar):
         for t in range(n_tracks):
             for g in range(start[t], start[t + 1]):
-                x = sigma[seg_ring[g]] * seg_len[g] / sin[p]
+                path[p, g] = seg_len[g] / sin[p]
+                x = sigma[seg_ring[g]] * path[p, g]
                 optical[p, g] = x
                 absorbed[p, g] = -np.expm1(-x)
                 transmit[p, t] *= 1.0 - absorbed[p, g]
@@ -110,7 +114,7 @@ def node_solve(
     while iterations < NODE_ITERATIONS:
         iterations += 1
         for i in range(n):
-            q[i] = (own[i] * phi[i] + s0[i]) / sigma[i]  # the flat source's psi~ limit
+            q[i] = own[i] * phi[i] + s0[i]  # psi~'s source: psi~ -> q / sigma
         # Leaving flux per track and polar angle from zero inflow, and its attenuation.
         inflow = 0.0
         if boundary == WHITE:
@@ -120,8 +124,12 @@ def node_solve(
                 for p in range(n_polar):
                     value = 0.0
                     for g in range(start[t], start[t + 1]):
+                        r = seg_ring[g]
+                        if optical[p, g] < THIN:
+                            value += q[r] * path[p, g]
+                            continue
                         omt = absorbed[p, g]
-                        value = value * (1.0 - omt) + q[seg_ring[g]] * omt
+                        value = value * (1.0 - omt) + q[r] / sigma[r] * omt
                     c = weight[t] * wmu[p] * sin[p]
                     numerator += c * value
                     denominator += c * (1.0 - transmit[p, t])
@@ -132,11 +140,16 @@ def node_solve(
                 value = inflow
                 for g in range(start[t], start[t + 1]):
                     r = seg_ring[g]
-                    omt = absorbed[p, g]
-                    average = q[r] + (value - q[r]) * omt / optical[p, g]
+                    if optical[p, g] < THIN:
+                        average = value + 0.5 * q[r] * path[p, g]
+                        value += q[r] * path[p, g]
+                    else:
+                        omt = absorbed[p, g]
+                        limit = q[r] / sigma[r]
+                        average = limit + (value - limit) * omt / optical[p, g]
+                        value = value * (1.0 - omt) + limit * omt
                     psi[p, g] = average
                     new[r] += weight[t] * wmu[p] * seg_len[g] * average
-                    value = value * (1.0 - omt) + q[r] * omt
         change = 0.0
         scale = 0.0
         for i in range(n):
@@ -146,6 +159,8 @@ def node_solve(
             phi[i] = value
         if change <= NODE_TOLERANCE * scale:
             break
+        if iterations == NODE_ITERATIONS:
+            raise RuntimeError("cylinder node source iteration did not converge")
     for i in range(n):
         phi_out[i] = phi[i]
     return iterations

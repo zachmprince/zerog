@@ -80,3 +80,14 @@ def test_bare_absorbing_cylinder_is_its_escape_probability(sigma):
     phi, area, _ = solve(radii, np.full(3, sigma), np.zeros(3), np.ones(3), VACUUM, 8, 16)
     average = (phi * area).sum() / area.sum()
     assert average == pytest.approx((1.0 - escape(sigma, 1.0)) / sigma, rel=1e-6)
+
+
+def test_white_heterogeneous_cell_with_a_void_gap_balances():
+    # A white boundary returns every leaving neutron: absorption equals the source.
+    radii = np.array([0.2, 0.41, 0.418, 0.475, 0.63])
+    sigma = np.array([0.9, 1.4, 0.0, 0.3, 1.1])
+    own = np.array([0.2, 0.5, 0.0, 0.1, 0.8])
+    s0 = np.array([1.0, 2.0, 0.0, 0.0, 0.0])
+    phi, area, _ = solve(radii, sigma, own, s0, WHITE, 6, 8)
+    assert np.all(np.isfinite(phi))
+    assert ((sigma - own) * phi * area).sum() == pytest.approx((s0 * area).sum(), rel=1e-11)

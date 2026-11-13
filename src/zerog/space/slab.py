@@ -15,7 +15,9 @@ Space is step characteristics on cells of width dx with flat sources, angle is d
 converges only at second order in a slab, whose angular flux has a kink at mu = 0 wherever
 there is an interface or a vacuum end: S_16 was 9% off a bare slab of optical thickness 0.1,
 which double-Gauss S_16 gets within 0.2% and S_64 within 1e-7. The self-scattering is iterated
-(source iteration) from the infinite-medium guess, which is exact for a uniform reflected slab.
+(source iteration) from the infinite-medium guess, which is exact for a uniform reflected slab,
+to a change in phi_0 below NODE_TOLERANCE of its largest value over the cells, so deeply
+depressed cells converge in absolute terms; failing to converge raises.
 Everything here is Numba-compilable on flat arrays, so the march inlines it.
 """
 
@@ -26,6 +28,8 @@ VACUUM = 0
 REFLECTIVE = 1
 NODE_TOLERANCE = 1e-13  # on the change in phi_0 per source iteration, relative to its largest
 NODE_ITERATIONS = 1000
+# Below this optical width a cell is treated as void: psi grows by q * path, the tau -> 0 limit.
+THIN = 1e-10
 
 
 def quadrature(n):
@@ -50,16 +54,22 @@ def legendre_table(mu, orders):
 
 
 @njit(cache=True, error_model="numpy")
-def _pass(sigma, q, optical, absorbed, inflow, forward, psi_out, row):
+def _pass(sigma, q, optical, absorbed, path, inflow, forward, psi_out, row):
     """One step-characteristic pass in one direction; returns the outgoing angular flux.
 
     q is the angular source density per cell, optical and absorbed each cell's optical width in
-    this direction and 1 - its transmission. With row >= 0, cell averages go to psi_out[row].
+    this direction and 1 - its transmission, path its width over |mu|. With row >= 0, cell
+    averages go to psi_out[row]. A void cell (optical below THIN) takes the tau -> 0 limit.
     """
     n = sigma.shape[0]
     psi = inflow
     for step in range(n):
         i = step if forward else n - 1 - step
+        if optical[i] < THIN:
+            if row >= 0:
+                psi_out[row, i] = psi + 0.5 * q[i] * path[i]
+            psi += q[i] * path[i]
+            continue
         omt = absorbed[i]
         s = q[i] / sigma[i]
         if row >= 0:
@@ -85,17 +95,20 @@ def node_solve(sigma, own, s0, s, dx, mu, w, p_table, left, right, guess, psi, m
     phi = guess
     if np.all(phi == 0.0):
         for i in range(n):
-            phi[i] = s0[i] / (sigma[i] - own[i])
+            removal = sigma[i] - own[i]
+            phi[i] = s0[i] / removal if removal > 0.0 else 0.0
     r_left = 1.0 if left == REFLECTIVE else 0.0
     r_right = 1.0 if right == REFLECTIVE else 0.0
     # Optical widths, 1 - transmissions and slab transmissions per direction, fixed at the node.
     optical = np.zeros((n_dir, n))
     absorbed = np.zeros((n_dir, n))
+    path = np.zeros((n_dir, n))
     across = np.zeros(n_dir)
     for m in range(n_dir):
         tau = 0.0
         for i in range(n):
-            optical[m, i] = sigma[i] * dx[i] / mu[m]
+            path[m, i] = dx[i] / mu[m]
+            optical[m, i] = sigma[i] * path[m, i]
             absorbed[m, i] = -np.expm1(-optical[m, i])
             tau += optical[m, i]
         across[m] = np.exp(-tau)
@@ -121,13 +134,14 @@ def node_solve(sigma, own, s0, s, dx, mu, w, p_table, left, right, guess, psi, m
             inflow = 0.0
             o = optical[m]
             ab = absorbed[m]
+            ln = path[m]
             if r_left > 0.0:
-                b = _pass(sigma, q_plus, o, ab, 0.0, True, psi, -1)
-                c = _pass(sigma, q_minus, o, ab, 0.0, False, psi, -1)
+                b = _pass(sigma, q_plus, o, ab, ln, 0.0, True, psi, -1)
+                c = _pass(sigma, q_minus, o, ab, ln, 0.0, False, psi, -1)
                 a = across[m]
                 inflow = r_left * (a * r_right * b + c) / (1.0 - r_left * r_right * a * a)
-            out = _pass(sigma, q_plus, o, ab, inflow, True, psi, m)
-            _pass(sigma, q_minus, o, ab, r_right * out, False, psi, n_dir + m)
+            out = _pass(sigma, q_plus, o, ab, ln, inflow, True, psi, m)
+            _pass(sigma, q_minus, o, ab, ln, r_right * out, False, psi, n_dir + m)
             for i in range(n):
                 new[i] += w[m] * (psi[m, i] + psi[n_dir + m, i])
         change = 0.0
@@ -138,6 +152,8 @@ def node_solve(sigma, own, s0, s, dx, mu, w, p_table, left, right, guess, psi, m
             phi[i] = new[i]
         if change <= NODE_TOLERANCE * scale:
             break
+        if iterations == NODE_ITERATIONS:
+            raise RuntimeError("slab node source iteration did not converge")
     for ell in range(moments.shape[0]):
         sign = 1.0 if ell % 2 == 0 else -1.0
         for i in range(n):

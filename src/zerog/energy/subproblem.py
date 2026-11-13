@@ -1578,6 +1578,13 @@ def sweeps(
     kernels = ops.inelastic
     n_coarse = kernels.coarse.shape[0]
     n_pairs = space.pair_term.shape[0]
+    if n_pairs and space.pair_term.max() >= ops.removal.shape[0]:
+        raise ValueError(
+            f"pairs reach term {space.pair_term.max()}, ops hold {ops.removal.shape[0]}: orders "
+            "above zero need the extended operators"
+        )
+    if ops.urr.terms.shape[0] and (space.geometry != 0 or space.n_cells > 1):
+        raise ValueError("probability tables need the one-cell 0D problem (decision 011)")
     lagged = np.zeros((n_pairs, n_coarse))
     if initial is not None:
         lagged = np.array(initial, dtype=float)

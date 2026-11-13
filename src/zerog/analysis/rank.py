@@ -156,7 +156,7 @@ def _errors(s, energy_total, cumulative, reference, mask, volume):
     cell = np.zeros(s.shape[0])
     total = np.zeros(s.shape[0])
     for r, (ref, gated) in enumerate(zip(reference, mask, strict=True)):
-        gated = np.asarray(gated, dtype=bool)
+        gated = np.asarray(gated, dtype=bool) & (ref != 0.0)  # a zero rate has no relative error
         if gated.any():
             err = np.abs(cumulative[:, r, gated] - ref[gated]) / np.abs(ref[gated])
             cell = np.maximum(cell, err.max(axis=1))
