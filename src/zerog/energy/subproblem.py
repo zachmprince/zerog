@@ -11,7 +11,7 @@ nodes, and the implicit part of each node's own panel moves to the left.
 Orders above zero enter as pseudo-terms with transfer rows (build_operators, order_rows).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from numba import njit
@@ -33,6 +33,8 @@ from zerog.energy.grid import MAX_PANEL, centred_weights, emission_weights, rate
 from zerog.energy.inelastic import InelasticKernels, no_inelastic, panel_hats
 from zerog.energy.urr import UrrData, band_mean, band_xs, in_range, no_urr
 from zerog.linalg import solve
+from zerog.space.cylinder import node_solve as cylinder_solve
+from zerog.space.slab import node_solve
 
 MAX_SWEEPS = 50
 SWEEP_TOLERANCE = 1e-12  # on the hats' emission, relative to the largest
@@ -521,7 +523,8 @@ def _light_window(
 
 
 # Cached, but Numba's cache only notices changes to this file, and a cached _march would keep
-# running an old callee from elastic.py or urr.py; _forget_stale_march drops it when they change.
+# running an old callee from elastic.py, urr.py or space/; _forget_stale_march drops it when they
+# change.
 @njit(error_model="numpy", cache=True)
 def _march(
     energy,
@@ -572,14 +575,42 @@ def _march(
     u_smooth,
     u_points,
     u_weights,
+    pair_term,
+    pair_cell,
+    pair_order,
+    geometry,
+    dx,
+    s_mu,
+    s_w,
+    p_table,
+    left,
+    right,
+    c_ring,
+    c_len,
+    c_start,
+    c_weight,
+    flux_orders,
+    psi_out,
 ):
-    """Forward substitution over the nodes from start, with F zero above it.
+    """Forward substitution over the nodes from start, with F zero above it, for every cell.
+
+    The march runs over pairs p of a cell pair_cell[p] and a term pair_term[p], each with its own
+    window state, densities d_removal[p] and d_scatter[p], restricted emission and lagged
+    emission. Pair p's emission is driven by its cell's flux moment pair_order[p] and deposits
+    into that cell's source of the same order. At each node every cell collects its removal, its
+    own panel's self-scattering and its sources, and the geometry solves for F there: 0 is a
+    point (0D: F = source / diagonal, cell by cell), 1 a slab (zerog.space.slab.node_solve, with
+    dx, the S_N half-quadrature s_mu and s_w, its Legendre table, and the end conditions), 2 an
+    annular cylinder (zerog.space.cylinder.node_solve: its tracks c_ring, c_len, c_start and
+    c_weight, polar cosines and weights in s_mu and s_w, ring areas in dx and its boundary in
+    right; isotropic scattering only). The 0D subproblem is one cell whose pairs are its terms,
+    all of order 0.
 
     Inelastic emission is restricted to coarse hats as each panel completes. A hat's row goes to
-    coarse_source once the march leaves the hat, replacing its lagged value; what lands in hats not
-    yet passed stays lagged until the caller's next sweep.
+    coarse_source (cells, orders, coarse) once the march leaves the hat, replacing its lagged
+    value; what lands in hats not yet passed stays lagged until the caller's next sweep.
 
-    Each term's running integral restarts once its block is a window wide. A window then spans at
+    Each pair's running integral restarts once its block is a window wide. A window then spans at
     most the current block and the previous one, so the subtraction cancels only local magnitudes
     and F keeps its relative accuracy when it falls faster than E.
 
@@ -598,46 +629,45 @@ def _march(
     takes each band's own products, so running sums are exact. Window edges and moment trees take
     each banded term's self-shielded cross section, sum_c sigma_c F_c / F, which shield returns
     per banded term: (total, elastic, capture, fission) at every node. capture is absorption less
-    fission.
+    fission. Bands need one cell whose pairs are its terms.
+
+    Returns the flux moments (cells, flux_orders, nodes), each cell's diagonal, the restricted
+    emission (pairs, coarse) and shield. With psi_out of shape (nodes, 2 * directions, cells),
+    a slab's cell-average angular fluxes at every node are kept there; a cylinder's are
+    (nodes, polar angles, segments).
     """
     n_terms = removal.shape[0]
+    n_pairs = pair_term.shape[0]
+    n_cells = source.shape[0]
     n = energy.shape[0]
     separable = mode > 0
     shared_cuts = mode == 2
-    flux = np.zeros(n)
-    diagonal = np.zeros(n)
-    running = np.zeros((n_terms, n))
-    pointer = np.zeros(n_terms, dtype=np.int64)
-    block_start = np.zeros(n_terms, dtype=np.int64)
-    previous_total = np.zeros(n_terms)
+    keep_psi = psi_out.shape[0] == n
+    flux = np.zeros((n_cells, flux_orders, n))
+    diagonal = np.zeros((n_cells, n))
+    running = np.zeros((n_pairs, n))
+    pointer = np.zeros(n_pairs, dtype=np.int64)
+    block_start = np.zeros(n_pairs, dtype=np.int64)
+    previous_total = np.zeros(n_pairs)
     width = np.array([-np.log(a) if a > 0.0 else WIDE_WINDOW for a in alpha])
     # Terms with no elastic scattering, such as the pseudo-terms of orders above zero, add nothing
     # to the window recursion, so they skip it (and their running sums stay zero).
-    elastic = np.zeros(n_terms, dtype=np.bool_)
+    term_elastic = np.zeros(n_terms, dtype=np.bool_)
     for t in range(n_terms):
         for m in range(n):
             if scatter[t, m] != 0.0:
-                elastic[t] = True
+                term_elastic[t] = True
                 break
     for j in range(u_terms.shape[0]):
-        elastic[u_terms[j]] = True  # band elastic can be nonzero where the smooth one is not
+        term_elastic[u_terms[j]] = True  # band elastic can be nonzero where the smooth one is not
+    elastic = np.zeros(n_pairs, dtype=np.bool_)
+    for p in range(n_pairs):
+        elastic[p] = term_elastic[pair_term[p]]
     restricted = np.zeros(lagged.shape)
-    # Anisotropic terms' slots in moments, and the node below which their direct sums stop.
-    slot = np.full(n_terms, -1)
+    # Anisotropic terms' bottoms and reach, then each pair's slots in the moment state.
     bottom = np.zeros(n_terms)
-    n_slots = 0
-    legendre_slot = np.full(n_terms, -1)
-    legendre_reach = np.zeros(n_terms, dtype=np.int64)
-    n_legendre = 0
-    active = np.zeros(n_terms, dtype=np.bool_)
     term_reach = np.zeros(n_terms, dtype=np.int64)
-    # Light targets in the Legendre form: below their bottom node a window is the fixed range from
-    # the bottom up to its edge, so cumulative moments from the grid's top serve every node there.
-    light_slot = np.full(n_terms, -1)
-    light_reach = 0
-    n_light = 0
-    # Panels the moment trees must hold: windows never reach below a term's bottom node.
-    tree_panels = 0
+    active = np.zeros(n_terms, dtype=np.bool_)
     for t in range(n_terms):
         reach = n - 1
         for m in range(n):
@@ -649,13 +679,27 @@ def _march(
         # starting below reach (an upscatter block's) has no anisotropic part for this term.
         term_reach[t] = reach
         active[t] = cutoff[t] < np.inf and start <= reach
+    slot = np.full(n_pairs, -1)
+    n_slots = 0
+    legendre_slot = np.full(n_pairs, -1)
+    n_legendre = 0
+    # Light targets in the Legendre form: below their bottom node a window is the fixed range from
+    # the bottom up to its edge, so cumulative moments from the grid's top serve every node there.
+    light_slot = np.full(n_pairs, -1)
+    light_reach = 0
+    n_light = 0
+    # Panels the moment trees must hold: windows never reach below a term's bottom node.
+    tree_panels = 0
+    for p in range(n_pairs):
+        t = pair_term[p]
+        if not elastic[p]:
+            continue
         if separable and active[t]:
-            slot[t] = n_slots
+            slot[p] = n_slots
             n_slots += 1
-            tree_panels = max(tree_panels, reach)
+            tree_panels = max(tree_panels, term_reach[t])
         if separable and active[t] and alpha[t] >= LEGENDRE_MIN_ALPHA and legendre_switch[t] > 0.0:
-            legendre_slot[t] = n_legendre
-            legendre_reach[t] = reach
+            legendre_slot[p] = n_legendre
             n_legendre += 1
         if (
             separable
@@ -663,11 +707,11 @@ def _march(
             and alpha[t] < LEGENDRE_MIN_ALPHA
             and legendre_switch[t] >= energy[0]
         ):
-            light_slot[t] = n_light
-            light_reach = max(light_reach, reach)
+            light_slot[p] = n_light
+            light_reach = max(light_reach, term_reach[t])
             n_light += 1
     size = moment_tree_size(tree_panels + 1)
-    # The Legendre form's running moments per term (elastic.legendre_panel_moments): the current
+    # The Legendre form's running moments per pair (elastic.legendre_panel_moments): the current
     # block's from its top node down to the last panel solved, the whole previous block's, and the
     # window top's from the top of the block holding it down to top_panel, all about each block's
     # top energy. own_a and own_b are panel k - 1's, per unit F there, kept for after the solve.
@@ -677,7 +721,9 @@ def _march(
     # previous block's start to the node being solved: two windows and two panels at most.
     capacity = 4
     for t in range(n_terms):
-        if legendre_slot[t] < 0:
+        if not (separable and active[t] and alpha[t] >= LEGENDRE_MIN_ALPHA):
+            continue
+        if not (legendre_switch[t] > 0.0 and term_elastic[t]):
             continue
         far = 0
         for m in range(n):
@@ -710,7 +756,7 @@ def _march(
     widths = np.log(energy[:-1] / energy[1:])
     trees = np.zeros((n_slots, 2 * size if n_slots > 0 else 0, 4))
     # Bands: each banded term's index, its band cross sections at this node and the one above, and
-    # every combination's F there.
+    # every combination's F there. With bands, pair p is term p of the one cell.
     n_banded = u_terms.shape[0]
     n_comb = u_points.shape[0]
     band_of = np.full(n_terms, -1)
@@ -736,10 +782,22 @@ def _march(
     d_band = np.zeros(n_comb)
     g_band = np.zeros(n_comb)
     smooth_k = np.zeros(4)
+    # Each cell's node equation: lhs F = rhs in 0D; in space its removal, own scattering and
+    # sources of every order.
+    lhs = np.zeros(n_cells)
+    rhs = np.zeros(n_cells)
+    sig_cell = np.zeros(n_cells)
+    own_cell = np.zeros(n_cells)
+    higher = np.zeros((max(flux_orders - 1, p_table.shape[0] - 1), n_cells))
+    n_dir = s_mu.shape[0]
+    if geometry == 2:
+        psi_node = np.zeros((n_dir, c_ring.shape[0]))
+    else:
+        psi_node = np.zeros((2 * n_dir, n_cells))
+    moments_node = np.zeros((flux_orders, n_cells))
+    guess = np.zeros(n_cells)
     # The node above start only sets the band state, which the panel down to start needs.
     for k in range(max(start - 1, 0), n):
-        lhs = streaming
-        rhs = source[k]
         # Band state at node k: which tables apply, and every combination's cross sections.
         any_now = False
         for j in range(n_banded):
@@ -816,49 +874,58 @@ def _march(
                 d_band[c] = 0.0
                 g_band[c] = 0.0
         common_own = 0.0
-        for t in range(n_terms):
+        for x in range(n_cells):
+            lhs[x] = streaming
+            rhs[x] = source[x, k]
+            sig_cell[x] = streaming
+            own_cell[x] = 0.0
+        for p in range(n_pairs):
+            t = pair_term[p]
+            x = pair_cell[p]
+            cell_flux = flux[x, 0]
             jt = band_of[t]
             # A banded term takes the band path where its tables apply at this node or the last.
             split = banded and jt >= 0 and (in_now[jt] or in_before[jt])
             if split:
                 for c in range(n_comb):
-                    d_band[c] += d_removal[t] * tot_now[jt, c]
+                    d_band[c] += d_removal[p] * tot_now[jt, c]
             else:
-                lhs += d_removal[t] * removal[t, k]
-            if k == 0 or not elastic[t]:
+                lhs[x] += d_removal[p] * removal[t, k]
+                sig_cell[x] += d_removal[p] * removal[t, k]
+            if k == 0 or not elastic[p]:
                 continue
             sigma = scatter[t]
             w = weights[k - 1]
-            if k > 1 and energy[k - 1] <= alpha[t] * energy[block_start[t]]:
-                previous_total[t] = running[t, k - 1]
-                running[t, k - 1] = 0.0
-                block_start[t] = k - 1
+            if k > 1 and energy[k - 1] <= alpha[t] * energy[block_start[p]]:
+                previous_total[p] = running[p, k - 1]
+                running[p, k - 1] = 0.0
+                block_start[p] = k - 1
             i = 1.0 / energy[k - 1]
             if split:
                 panel = 0.0
                 for c in range(n_comb):
                     panel += f_before[c] * (el_before[jt, c] * w[0] + el_now[jt, c] * w[2])
-                known = running[t, k - 1] + i * panel
+                known = running[p, k - 1] + i * panel
             else:
-                panel = flux[k - 1] * (sigma[k - 1] * w[0] + sigma[k] * w[2])
-                known = running[t, k - 1] + i * panel
+                panel = cell_flux[k - 1] * (sigma[k - 1] * w[0] + sigma[k] * w[2])
+                known = running[p, k - 1] + i * panel
             own = i * (sigma[k - 1] * w[1] + sigma[k] * w[3]) if not split else 0.0
             factor = energy[k] / (1.0 - alpha[t])
             window = known
             if alpha[t] > 0.0:
                 edge = energy[k] / alpha[t]
                 if edge < energy[0]:
-                    j = pointer[t]
+                    j = pointer[p]
                     while energy[j + 1] >= edge:
                         j += 1
-                    pointer[t] = j
-                    # running[t, j] may belong to the previous block, which still holds its values
+                    pointer[p] = j
+                    # running[p, j] may belong to the previous block, which still holds its values
                     # below the node where it ended.
-                    part = _edge_integral(energy, sigma, flux, running[t], j, edge)
-                    window += -part if j >= block_start[t] else previous_total[t] - part
+                    part = _edge_integral(energy, sigma, cell_flux, running[p], j, edge)
+                    window += -part if j >= block_start[p] else previous_total[p] - part
                 else:
-                    window += previous_total[t]
-            ls = legendre_slot[t]
+                    window += previous_total[p]
+            ls = legendre_slot[p]
             if ls >= 0 and k > 1 and energy[k - 1] <= alpha[t] * energy[current_start[ls]]:
                 for q in range(n_moments):
                     previous[ls, q] = current[ls, q]
@@ -868,17 +935,17 @@ def _march(
             if (
                 ls >= 0
                 and energy[k] / alpha[t] <= legendre_switch[t]
-                and energy[pointer[t]] > cutoff[t]
+                and energy[pointer[p]] > cutoff[t]
             ):
                 extra, extra_own = _legendre_window(
                     energy,
                     widths,
                     k,
                     sigma,
-                    flux,
+                    cell_flux,
                     alpha[t],
-                    pointer[t],
-                    legendre_reach[t],
+                    pointer[p],
+                    term_reach[t],
                     current_start[ls],
                     previous_start[ls],
                     current[ls],
@@ -900,20 +967,20 @@ def _march(
                     span_sum,
                     scratch,
                 )
-                own_ready[ls] = k - 1 < legendre_reach[t]
+                own_ready[ls] = k - 1 < term_reach[t]
                 window += extra
                 own += extra_own
-            elif light_slot[t] >= 0 and k > term_reach[t]:
+            elif light_slot[p] >= 0 and k > term_reach[t]:
                 extra = _light_window(
                     energy,
                     widths,
                     k,
                     sigma,
-                    flux,
+                    cell_flux,
                     alpha[t],
-                    pointer[t],
+                    pointer[p],
                     term_reach[t],
-                    cumulative[light_slot[t]],
+                    cumulative[light_slot[p]],
                     legendre_b,
                     tables[t],
                     tables[t + 1],
@@ -925,17 +992,17 @@ def _march(
                     scratch,
                 )
                 window += extra
-            elif slot[t] >= 0 and energy[pointer[t]] > cutoff[t]:
+            elif slot[p] >= 0 and energy[pointer[p]] > cutoff[t]:
                 extra, extra_own = separable_correction(
                     energy,
                     k,
                     sigma,
-                    flux,
+                    cell_flux,
                     alpha[t],
-                    pointer[t],
+                    pointer[p],
                     bottom[t],
                     widths,
-                    trees[slot[t]],
+                    trees[slot[p]],
                     size,
                     t,
                     tables,
@@ -947,15 +1014,15 @@ def _march(
                 )
                 window += extra
                 own += extra_own
-            elif active[t] and energy[pointer[t]] > cutoff[t]:
+            elif active[t] and energy[pointer[p]] > cutoff[t]:
                 extra, extra_own, mean = anisotropic_correction(
                     energy,
                     k,
                     sigma,
-                    flux,
+                    cell_flux,
                     alpha[t],
                     width[t],
-                    pointer[t],
+                    pointer[p],
                     energy[k] / alpha[t] if alpha[t] > 0.0 else np.inf,
                     cutoff[t],
                     t,
@@ -976,37 +1043,45 @@ def _march(
                 # own holds the anisotropic part only, taken as common to every band.
                 for c in range(n_comb):
                     band_own = i * (el_before[jt, c] * w[1] + el_now[jt, c] * w[3]) + own
-                    g_band[c] += d_scatter[t] * factor * band_own
+                    g_band[c] += d_scatter[p] * factor * band_own
             elif banded:
-                common_own += d_scatter[t] * factor * own
+                common_own += d_scatter[p] * factor * own
             else:
-                lhs -= d_scatter[t] * factor * own
-            rhs += d_scatter[t] * factor * window
-            running[t, k] = known  # completed below, once F[k] is known
+                lhs[x] -= d_scatter[p] * factor * own
+                own_cell[x] += d_scatter[p] * factor * own
+            rhs[x] += d_scatter[p] * factor * window
+            running[p, k] = known  # completed below, once F[k] is known
         m = node_m[k]
         theta = node_theta[k]
-        rhs += (1.0 - theta) * coarse_source[m] / hat[m] + theta * coarse_source[m + 1] / hat[m + 1]
+        for x in range(n_cells):
+            rhs[x] += (1.0 - theta) * coarse_source[x, 0, m] / hat[m] + theta * coarse_source[
+                x, 0, m + 1
+            ] / hat[m + 1]
+            for ell in range(1, coarse_source.shape[1]):
+                higher[ell - 1, x] = (1.0 - theta) * coarse_source[x, ell, m] / hat[
+                    m
+                ] + theta * coarse_source[x, ell, m + 1] / hat[m + 1]
         if banded:
             coupling = 0.0
             for c in range(n_comb):
-                d_band[c] += lhs
+                d_band[c] += lhs[0]
                 g_band[c] += common_own
                 coupling += u_weights[c] * g_band[c] / d_band[c]
-            shared = rhs / (1.0 - coupling)
+            shared = rhs[0] / (1.0 - coupling)
             total = 0.0
             for c in range(n_comb):
                 f_now[c] = u_weights[c] * shared / d_band[c]
                 total += f_now[c]
-            flux[k] = total
+            flux[0, 0, k] = total
             # The effective diagonal, whatever the source; a band at or below zero is reported.
             inverse = 0.0
             lowest = d_band[0]
             for c in range(n_comb):
                 inverse += u_weights[c] / d_band[c]
                 lowest = min(lowest, d_band[c])
-            diagonal[k] = (1.0 - coupling) / inverse
+            diagonal[0, k] = (1.0 - coupling) / inverse
             if lowest <= 0.0:
-                diagonal[k] = min(diagonal[k], lowest)
+                diagonal[0, k] = min(diagonal[0, k], lowest)
             for j in range(n_banded):
                 if not in_now[j]:
                     continue
@@ -1021,32 +1096,83 @@ def _march(
                     for q in range(4):
                         shield[j, q, k] = sums[q] / total
                     scatter[t, k] = shield[j, 1, k]
-        else:
-            diagonal[k] = lhs
-            flux[k] = rhs / lhs
+        elif geometry == 0:
+            for x in range(n_cells):
+                diagonal[x, k] = lhs[x]
+                flux[x, 0, k] = rhs[x] / lhs[x]
             for c in range(n_comb):
-                f_now[c] = u_weights[c] * flux[k]
-        if k > 0 and values.shape[0] > 0:
-            p = panel_m[k - 1]
-            w = rates[k - 1]
-            for t in range(n_terms):
-                sigma = emission[t]
-                rate = sigma[k - 1] * (w[0] * flux[k - 1] + w[1] * flux[k]) + sigma[k] * (
-                    w[2] * flux[k - 1] + w[3] * flux[k]
+                f_now[c] = u_weights[c] * flux[0, 0, k]
+        else:
+            # The last node's F starts the source iteration; zeros take the infinite medium's.
+            for x in range(n_cells):
+                guess[x] = flux[x, 0, k - 1] if k > start else 0.0
+                diagonal[x, k] = sig_cell[x] - own_cell[x]
+            if geometry == 1:
+                node_solve(
+                    sig_cell,
+                    own_cell,
+                    rhs,
+                    higher,
+                    dx,
+                    s_mu,
+                    s_w,
+                    p_table,
+                    left,
+                    right,
+                    guess,
+                    psi_node,
+                    moments_node,
                 )
-                restricted[t, p] += rate * panel_share[k - 1]
-                restricted[t, p + 1] += rate * (1.0 - panel_share[k - 1])
-            if k == coarse_index[p + 1]:
-                # Hat p is complete: send its emission, less what the lagged pass already sent.
-                for t in range(n_terms):
-                    change = d_scatter[t] * (restricted[t, p] - lagged[t, p])
-                    row_start = starts[t, p]
-                    for c in range(first[t, p], last[t, p]):
-                        coarse_source[c] += change * values[row_start + c - first[t, p]]
+            else:
+                cylinder_solve(
+                    sig_cell,
+                    own_cell,
+                    rhs,
+                    c_ring,
+                    c_len,
+                    c_start,
+                    c_weight,
+                    s_mu,
+                    s_w,
+                    dx,
+                    right,
+                    guess,
+                    psi_node,
+                    moments_node[0],
+                )
+            for x in range(n_cells):
+                for ell in range(flux_orders):
+                    flux[x, ell, k] = moments_node[ell, x]
+            if keep_psi:
+                for r in range(psi_node.shape[0]):
+                    for c in range(psi_node.shape[1]):
+                        psi_out[k, r, c] = psi_node[r, c]
+        if k > 0 and values.shape[0] > 0:
+            hat_p = panel_m[k - 1]
+            w = rates[k - 1]
+            for p in range(n_pairs):
+                sigma = emission[pair_term[p]]
+                driving = flux[pair_cell[p], pair_order[p]]
+                rate = sigma[k - 1] * (w[0] * driving[k - 1] + w[1] * driving[k]) + sigma[k] * (
+                    w[2] * driving[k - 1] + w[3] * driving[k]
+                )
+                restricted[p, hat_p] += rate * panel_share[k - 1]
+                restricted[p, hat_p + 1] += rate * (1.0 - panel_share[k - 1])
+            if k == coarse_index[hat_p + 1]:
+                # Hat hat_p is complete: send its emission, less what the lagged pass already sent.
+                for p in range(n_pairs):
+                    t = pair_term[p]
+                    change = d_scatter[p] * (restricted[p, hat_p] - lagged[p, hat_p])
+                    row_start = starts[t, hat_p]
+                    target = coarse_source[pair_cell[p], pair_order[p]]
+                    for c in range(first[t, hat_p], last[t, hat_p]):
+                        target[c] += change * values[row_start + c - first[t, hat_p]]
         if k > 0:
-            for t in range(n_terms):
-                if not elastic[t]:
+            for p in range(n_pairs):
+                if not elastic[p]:
                     continue
+                t = pair_term[p]
+                cell_flux = flux[pair_cell[p], 0]
                 sigma = scatter[t]
                 w = weights[k - 1]
                 jt = band_of[t]
@@ -1054,22 +1180,22 @@ def _march(
                     panel = 0.0
                     for c in range(n_comb):
                         panel += f_now[c] * (el_before[jt, c] * w[1] + el_now[jt, c] * w[3])
-                    running[t, k] += panel / energy[k - 1]
+                    running[p, k] += panel / energy[k - 1]
                 else:
-                    running[t, k] += (
-                        flux[k] * (sigma[k - 1] * w[1] + sigma[k] * w[3]) / energy[k - 1]
+                    running[p, k] += (
+                        cell_flux[k] * (sigma[k - 1] * w[1] + sigma[k] * w[3]) / energy[k - 1]
                     )
                 # Windows of nodes below alpha * switch take the Legendre form, and those above
                 # reach no panel below it, so the tree stops there.
                 if (
-                    slot[t] >= 0
+                    slot[p] >= 0
                     and k - 1 < tree_panels
-                    and (legendre_slot[t] < 0 or energy[k - 1] > alpha[t] * legendre_switch[t])
+                    and (legendre_slot[p] < 0 or energy[k - 1] > alpha[t] * legendre_switch[t])
                 ):
                     moment_tree_add(
-                        trees[slot[t]], size, energy, sigma, flux, moment_weights, k - 1
+                        trees[slot[p]], size, energy, sigma, cell_flux, moment_weights, k - 1
                     )
-                lt = light_slot[t]
+                lt = light_slot[p]
                 if lt >= 0 and energy[k - 1] > bottom[t]:
                     for q in range(n_moments):
                         part_a[q] = 0.0
@@ -1093,10 +1219,12 @@ def _march(
                     )
                     for q in range(n_moments):
                         cumulative[lt, k, q] = (
-                            cumulative[lt, k - 1, q] + flux[k - 1] * part_a[q] + flux[k] * part_b[q]
+                            cumulative[lt, k - 1, q]
+                            + cell_flux[k - 1] * part_a[q]
+                            + cell_flux[k] * part_b[q]
                         )
-                ls = legendre_slot[t]
-                if ls >= 0 and k - 1 < legendre_reach[t]:
+                ls = legendre_slot[p]
+                if ls >= 0 and k - 1 < term_reach[t]:
                     # Banded terms' sigma at k changed with the solve, so their panel is redone.
                     if not own_ready[ls] or (jt >= 0 and banded):
                         for q in range(n_moments):
@@ -1121,7 +1249,7 @@ def _march(
                         )
                     ring = (k - 1) % capacity
                     for q in range(n_moments):
-                        value = flux[k - 1] * own_a[ls, q] + flux[k] * own_b[ls, q]
+                        value = cell_flux[k - 1] * own_a[ls, q] + cell_flux[k] * own_b[ls, q]
                         stored[ls, ring, q] = value
                         current[ls, q] += value
                     own_ready[ls] = False
@@ -1137,9 +1265,10 @@ def _forget_stale_march():
     from pathlib import Path
 
     from zerog.energy import elastic, urr
+    from zerog.space import cylinder, slab
 
     digest = hashlib.sha256()
-    for module in (elastic, urr):
+    for module in (elastic, urr, slab, cylinder):
         digest.update(Path(module.__file__).read_bytes())
     try:
         folder = Path(_march._cache._cache_path)
@@ -1158,16 +1287,19 @@ _forget_stale_march()
 
 
 @njit
-def _lagged_source(d_scatter, lagged, starts, first, last, values, n_coarse):
-    out = np.zeros(n_coarse)
-    for t in range(lagged.shape[0]):
-        for j in range(n_coarse):
-            change = d_scatter[t] * lagged[t, j]
+def _lagged_source(
+    d_scatter, lagged, starts, first, last, values, pair_term, pair_cell, pair_order, target
+):
+    """Add each pair's lagged hat emission, through its term's rows, into target[cell, order]."""
+    for p in range(lagged.shape[0]):
+        t = pair_term[p]
+        out = target[pair_cell[p], pair_order[p]]
+        for j in range(lagged.shape[1]):
+            change = d_scatter[p] * lagged[p, j]
             if change == 0.0:
                 continue  # block marches lag nothing above the block
             for c in range(first[t, j], last[t, j]):
                 out[c] += change * values[starts[t, j] + c - first[t, j]]
-    return out
 
 
 def upscatter_block(kernels):
@@ -1197,24 +1329,93 @@ def upscatter_block(kernels):
     return first_hat, int(kernels.coarse_index[max(reach - 1, 0)])
 
 
+@dataclass(frozen=True)
+class Space:
+    """Cells and their geometry for a spatial march. geometry is 0 (point: cells are independent
+    0D problems), 1 (slab) or 2 (annular cylinder). pair_term, pair_cell and pair_order describe
+    each pair (_march); the slab's dx (cm), S_N half-quadrature mu and w, Legendre table, and end
+    conditions (zerog.space.slab.VACUUM or REFLECTIVE) are as zerog.space.slab.node_solve takes
+    them.
+    flux_orders is the number of flux moments kept per cell."""
+
+    n_cells: int
+    pair_term: np.ndarray
+    pair_cell: np.ndarray
+    pair_order: np.ndarray
+    geometry: int = 0
+    dx: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    mu: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    w: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    p_table: np.ndarray = field(default_factory=lambda: np.zeros((1, 0)))
+    left: int = 0
+    right: int = 0
+    flux_orders: int = 1
+    # A cylinder's tracks (zerog.space.cylinder.tracks); its polar angles go in mu and w, its ring
+    # areas in dx and its boundary in right.
+    c_ring: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    c_len: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    c_start: np.ndarray = field(default_factory=lambda: np.zeros(1, dtype=np.int64))
+    c_weight: np.ndarray = field(default_factory=lambda: np.zeros(0))
+
+
+def point_space(n_terms):
+    """The 0D subproblem's space: one cell whose pairs are its terms, of order 0."""
+    return Space(
+        1,
+        np.arange(n_terms, dtype=np.int64),
+        np.zeros(n_terms, dtype=np.int64),
+        np.zeros(n_terms, dtype=np.int64),
+    )
+
+
 def march(ops, removal, scatter, streaming, source, lagged, start=0, anisotropy="separable"):
     """One march from node start with lagged hat emission (terms, coarse nodes): (flux, diagonal,
     restricted emission, shield). removal is (terms) and scatter (terms, 1), as solve_energy takes
     them; F is zero above start, and source must be too."""
-    kernels = ops.inelastic
-    n_coarse = kernels.coarse.shape[0]
     removal = np.asarray(removal, dtype=float)
     scatter = np.asarray(scatter, dtype=float)
     source = np.asarray(source, dtype=float)
+    space = point_space(removal.shape[0])
+    flux, diagonal, restricted, shield = space_march(
+        ops, space, removal, scatter[:, 0], streaming, source[None, :], lagged, start, anisotropy
+    )
+    return flux[0, 0], diagonal[0], restricted, shield
+
+
+def space_march(
+    ops,
+    space,
+    d_removal,
+    d_scatter,
+    streaming,
+    source,
+    lagged,
+    start=0,
+    anisotropy="separable",
+    psi=None,
+):
+    """One march over space's pairs: d_removal and d_scatter are per pair, source (cells,
+    energies) and lagged (pairs, coarse nodes). Returns (flux moments (cells, orders, energies),
+    diagonal (cells, energies), restricted emission (pairs, coarse), shield). psi, if given as
+    (energies, 2 * directions, cells), receives a slab's cell-average angular fluxes, or as
+    (energies, polar angles, segments) a cylinder's segment averages."""
+    kernels = ops.inelastic
+    n_coarse = kernels.coarse.shape[0]
+    d_removal = np.asarray(d_removal, dtype=float)
+    d_scatter = np.asarray(d_scatter, dtype=float)
     lagged = np.asarray(lagged, dtype=float)
-    coarse_source = _lagged_source(
-        scatter[:, 0],
+    coarse_source = np.zeros((space.n_cells, space.flux_orders, n_coarse))
+    _lagged_source(
+        d_scatter,
         lagged,
         kernels.starts,
         kernels.first,
         kernels.last,
         kernels.values,
-        n_coarse,
+        space.pair_term,
+        space.pair_cell,
+        space.pair_order,
+        coarse_source,
     )
     return _march(
         ops.energy,
@@ -1222,10 +1423,10 @@ def march(ops, removal, scatter, streaming, source, lagged, start=0, anisotropy=
         ops.scatter,
         ops.alpha,
         ops.emission_weights,
-        removal,
-        scatter[:, 0],
+        d_removal,
+        d_scatter,
         float(streaming),
-        source,
+        np.asarray(source, dtype=float),
         ops.angle.tables,
         ops.angle.table_energy,
         ops.angle.points,
@@ -1265,6 +1466,22 @@ def march(ops, removal, scatter, streaming, source, lagged, start=0, anisotropy=
         ops.urr.smooth,
         ops.urr.points,
         ops.urr.weights,
+        space.pair_term,
+        space.pair_cell,
+        space.pair_order,
+        space.geometry,
+        space.dx,
+        space.mu,
+        space.w,
+        space.p_table,
+        space.left,
+        space.right,
+        space.c_ring,
+        space.c_len,
+        space.c_start,
+        space.c_weight,
+        space.flux_orders,
+        np.zeros((0, 0, 0)) if psi is None else psi,
     )
 
 
@@ -1326,39 +1543,74 @@ def solve_energy(
             f"shape: removal {removal.shape}, scatter {scatter.shape} and source {source.shape} "
             f"do not fit {n_terms} terms and {n} energies"
         )
+    flux, diagonal, count, applications, shield, converged, emission = sweeps(
+        ops,
+        point_space(n_terms),
+        removal,
+        scatter[:, 0],
+        streaming,
+        source[None, :],
+        anisotropy,
+        initial,
+        max_sweeps,
+    )
+    return EnergySolution(flux[0, 0], diagonal[0], count, applications, shield, converged, emission)
+
+
+def sweeps(
+    ops,
+    space,
+    d_removal,
+    d_scatter,
+    streaming,
+    source,
+    anisotropy="separable",
+    initial=None,
+    max_sweeps=None,
+    psi=None,
+):
+    """solve_energy's sweeps over space's pairs (space_march), for one cell or many.
+
+    Returns (flux moments, diagonal, sweeps, block marches, shield, converged, emission), with
+    emission the lagged hat emission the next sweep would take, (pairs, coarse). psi, if given,
+    receives the last sweep's angular fluxes (space_march).
+    """
     kernels = ops.inelastic
     n_coarse = kernels.coarse.shape[0]
-    lagged = np.zeros((n_terms, n_coarse))
+    n_pairs = space.pair_term.shape[0]
+    lagged = np.zeros((n_pairs, n_coarse))
     if initial is not None:
         lagged = np.array(initial, dtype=float)
-        if lagged.shape != (n_terms, n_coarse):
-            raise ValueError(f"shape: initial {lagged.shape} must be {(n_terms, n_coarse)}")
+        if lagged.shape != (n_pairs, n_coarse):
+            raise ValueError(f"shape: initial {lagged.shape} must be {(n_pairs, n_coarse)}")
 
-    def sweep(source, lagged, start):
-        return march(ops, removal, scatter, streaming, source, lagged, start, anisotropy)
+    def sweep(source, lagged, start, psi=None):
+        return space_march(
+            ops, space, d_removal, d_scatter, streaming, source, lagged, start, anisotropy, psi
+        )
 
     block = upscatter_block(kernels) if kernels.values.shape[0] > 0 else None
     applications = 0
     limit = MAX_SWEEPS if max_sweeps is None else min(int(max_sweeps), MAX_SWEEPS)
     for count in range(1, limit + 1):
-        flux, diagonal, restricted, shield = sweep(source, lagged, 0)
+        flux, diagonal, restricted, shield = sweep(source, lagged, 0, psi)
         scale = np.abs(restricted).max()
         if (
             kernels.values.shape[0] == 0
             or np.abs(restricted - lagged).max() <= ops.sweep_tolerance * scale
         ):
-            return EnergySolution(flux, diagonal, count, applications, shield, emission=restricted)
+            return flux, diagonal, count, applications, shield, True, restricted
         if block is None:
             lagged = restricted
             if count == limit and max_sweeps is not None:
-                return EnergySolution(flux, diagonal, count, applications, shield, False, lagged)
+                return flux, diagonal, count, applications, shield, False, lagged
             continue
         first_hat, start = block
-        zero = np.zeros(n)
-        shape = (n_terms, n_coarse - first_hat)
+        zero = np.zeros(source.shape)
+        shape = (n_pairs, n_coarse - first_hat)
 
         def apply(v, first_hat=first_hat, start=start, zero=zero, shape=shape):
-            x = np.zeros((n_terms, n_coarse))
+            x = np.zeros((n_pairs, n_coarse))
             x[:, first_hat:] = v.reshape(shape)
             out = sweep(zero, x, start)[2]
             return v - out[:, first_hat:].ravel()
@@ -1379,5 +1631,5 @@ def solve_energy(
         updated[:, first_hat:] = lagged[:, first_hat:] + change.reshape(shape)
         lagged = updated
         if count == limit and max_sweeps is not None:
-            return EnergySolution(flux, diagonal, count, applications, shield, False, lagged)
+            return flux, diagonal, count, applications, shield, False, lagged
     raise RuntimeError(f"inelastic sweeps did not converge in {MAX_SWEEPS}")

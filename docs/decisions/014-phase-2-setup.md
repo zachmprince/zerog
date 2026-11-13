@@ -17,9 +17,10 @@ needs a full-order reference: pointwise energy × 1D space × angle.
   diagonal. The 0D subproblem is the one-cell case and must stay bit-identical to study 08's
   baselines. Keeping one kernel means the reference and the PGD energy subproblem cannot drift
   apart.
-- **Slab:** step characteristics with Gauss-Legendre S_N and P_L scattering. **Cylinder:** annular
-  method of characteristics with a white boundary and flat sources per ring. Anisotropy starts at
-  P1 and goes higher only if the twin needs it.
+- **Slab:** step characteristics with double-Gauss S_N (Gauss-Legendre on each half range, which
+  converges spectrally across interfaces and vacuum ends, where full-range Gauss is second order)
+  and P_L scattering. **Cylinder:** annular method of characteristics with a white boundary and
+  flat sources per ring. Anisotropy starts at P1 and goes higher only if the twin needs it.
 - **Reference against its twins:** k within 100 pcm, and gated per-cell rates within 0.5%. This is
   looser than Phase 1's 0D gate because 1D adds spatial and angular discretization, and Phase 1's
   inelastic, thermal and probability-table physics stays at order 0 (decision 012). Probability
