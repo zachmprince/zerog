@@ -1,11 +1,14 @@
 """Study 09: the 1D reference solver's k and per-cell rates against its OpenMC twins.
 
 Usage:
-    run.py <case> [--rtol R] [--exact] [--orders L] [--sn N] [--rings N] [--polar N] [--save]
+    run.py <case> [--rtol R] [--subdivide S] [--exact] [--orders L] [--sn N] [--rings N]
+           [--polar N] [--save]
 
 Builds the case's problem on one union grid (zerog.energy.mix.build_problem), solves k in space
 (zerog.space.reference.solve_k_space) and, if benchmarks/06-pin-cells/<case>.json exists,
-compares k, per-cell rates and per-region flux bins with it. --exact keeps the exact anisotropic
+compares k, per-cell rates and per-region flux bins with it. The grid defaults to decision 010's
+(rtol 1e-3, subdivide 2): at 1% and no subdivision the SFR cell was 232 pcm off, all of it a
+softer spectrum, as study 04 found for 1% grids in 0D. --exact keeps the exact anisotropic
 windows; by default the Legendre form (8, 1.0) runs, within 1 pcm of them (decision 013).
 --orders adds elastic Legendre orders to a slab. --save writes k, the flux and timings to
 results/<case>-<tag>.npz (gitignored).
@@ -37,7 +40,7 @@ RESULTS = HERE.parent / "results"
 CACHE = os.environ.get("ZEROG_KERNEL_CACHE")
 
 
-def build(case, rtol, legendre, orders):
+def build(case, rtol, legendre, orders, subdivide=2):
     spec = CASES[case]
     materials = {name: (spec["label"], dens) for name, dens in spec["materials"].items()}
     return build_problem(
@@ -45,6 +48,7 @@ def build(case, rtol, legendre, orders):
         energy_min=spec["energy_min"],
         sab=spec["sab"],
         rtol=rtol,
+        subdivide=subdivide,
         cache=CACHE,
         legendre=legendre,
         orders=orders,
@@ -157,7 +161,8 @@ def compare(case, problem, eigen, composition, volume):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("case", choices=list(CASES))
-    parser.add_argument("--rtol", type=float, default=1e-2)
+    parser.add_argument("--rtol", type=float, default=1e-3)
+    parser.add_argument("--subdivide", type=int, default=2)
     parser.add_argument("--exact", action="store_true")
     parser.add_argument("--orders", type=int, default=0)
     parser.add_argument("--sn", type=int, default=16)
@@ -167,7 +172,7 @@ def main():
     args = parser.parse_args()
     legendre = None if args.exact else (8, 1.0)
     start = time.perf_counter()
-    problem = build(args.case, args.rtol, legendre, args.orders)
+    problem = build(args.case, args.rtol, legendre, args.orders, args.subdivide)
     built = time.perf_counter() - start
     space, d_r, d_s, composition, volume = space_of(
         args.case, problem, args.orders, args.sn, args.rings, args.polar
@@ -188,7 +193,7 @@ def main():
     compare(args.case, problem, eigen, composition, volume)
     if args.save:
         RESULTS.mkdir(exist_ok=True)
-        tag = f"r{args.rtol:g}-{'exact' if args.exact else 'leg'}-L{args.orders}"
+        tag = f"r{args.rtol:g}s{args.subdivide}-{'exact' if args.exact else 'leg'}-L{args.orders}"
         np.savez(
             RESULTS / f"{args.case}-{tag}.npz",
             energy=problem.energy,

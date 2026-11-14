@@ -28,6 +28,9 @@ VACUUM = 0
 REFLECTIVE = 1
 NODE_TOLERANCE = 1e-13  # on the change in phi_0 per source iteration, relative to its largest
 NODE_ITERATIONS = 1000
+# Fluxes this small are denormal or near it (seen at 1e-318 in Krylov vectors of the thermal
+# block), where no relative test can pass: a change below this is converged.
+TINY = 1e-280
 # Below this optical width a cell is treated as void: psi grows by q * path, the tau -> 0 limit.
 THIN = 1e-10
 
@@ -112,6 +115,16 @@ def node_solve(sigma, own, s0, s, dx, mu, w, p_table, left, right, guess, psi, m
             absorbed[m, i] = -np.expm1(-optical[m, i])
             tau += optical[m, i]
         across[m] = np.exp(-tau)
+    # Convergence is relative to the larger of phi and the source's own scale: with sources of
+    # both signs (the thermal block's Krylov vectors) phi can be far smaller than the terms that
+    # make it, whose round-off would otherwise stall the iteration.
+    source_scale = 0.0
+    for i in range(n):
+        if sigma[i] > 0.0:
+            size = abs(s0[i])
+            for ell in range(n_src):
+                size += (2 * ell + 3) * abs(s[ell, i])
+            source_scale = max(source_scale, size / sigma[i])
     iterations = 0
     while iterations < NODE_ITERATIONS:
         iterations += 1
@@ -150,7 +163,7 @@ def node_solve(sigma, own, s0, s, dx, mu, w, p_table, left, right, guess, psi, m
             change = max(change, abs(new[i] - phi[i]))
             scale = max(scale, abs(new[i]))
             phi[i] = new[i]
-        if change <= NODE_TOLERANCE * scale:
+        if change <= NODE_TOLERANCE * max(scale, source_scale) or change <= TINY:
             break
         if iterations == NODE_ITERATIONS:
             raise RuntimeError("slab node source iteration did not converge")

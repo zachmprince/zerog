@@ -27,6 +27,9 @@ VACUUM = 0
 WHITE = 1
 NODE_TOLERANCE = 1e-13
 NODE_ITERATIONS = 1000
+# Fluxes this small are denormal or near it (seen at 1e-318 in Krylov vectors of the thermal
+# block), where no relative test can pass: a change below this is converged.
+TINY = 1e-280
 THIN = 1e-10  # optical length below which a segment is void (tau -> 0 limit)
 
 
@@ -110,6 +113,13 @@ def node_solve(
                 optical[p, g] = x
                 absorbed[p, g] = -np.expm1(-x)
                 transmit[p, t] *= 1.0 - absorbed[p, g]
+    # Convergence is relative to the larger of phi and the source's own scale: with sources of
+    # both signs (the thermal block's Krylov vectors) phi can be far smaller than the terms that
+    # make it, whose round-off would otherwise stall the iteration.
+    source_scale = 0.0
+    for i in range(n):
+        if sigma[i] > 0.0:
+            source_scale = max(source_scale, abs(s0[i]) / sigma[i])
     iterations = 0
     while iterations < NODE_ITERATIONS:
         iterations += 1
@@ -157,7 +167,7 @@ def node_solve(
             change = max(change, abs(value - phi[i]))
             scale = max(scale, abs(value))
             phi[i] = value
-        if change <= NODE_TOLERANCE * scale:
+        if change <= NODE_TOLERANCE * max(scale, source_scale) or change <= TINY:
             break
         if iterations == NODE_ITERATIONS:
             raise RuntimeError("cylinder node source iteration did not converge")
