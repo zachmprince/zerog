@@ -90,20 +90,28 @@ def cell_rates(problem, composition, volume, flux):
     return {k: np.array(v) for k, v in out.items()}
 
 
+def bin_integrals(energy, flux, low, high):
+    """The lethargy integral of F, linear in lethargy between nodes, over each bin [low, high]:
+    exact for the interpolant, with F interpolated at bin edges that fall between nodes."""
+    u = np.log(energy[0] / energy)
+    cumulative = np.concatenate([[0.0], np.cumsum(0.5 * (flux[1:] + flux[:-1]) * np.diff(u))])
+
+    def at(e):
+        x = np.log(energy[0] / e)
+        j = np.clip(np.searchsorted(u, x, side="right") - 1, 0, u.shape[0] - 2)
+        t = (x - u[j]) / (u[j + 1] - u[j])
+        f = flux[j] + t * (flux[j + 1] - flux[j])
+        return cumulative[j] + 0.5 * (flux[j] + f) * (x - u[j])
+
+    return at(low) - at(high)
+
+
 def region_bins(problem, names, volume, flux, low, high):
     """Each region's volume-integrated flux in the twin's bins."""
-    energy = problem.energy
     out = {}
     for region in dict.fromkeys(names):
         total = sum(v * flux[x, 0] for x, v in enumerate(volume) if names[x] == region)
-        bins = np.empty(low.shape[0])
-        for b in range(low.shape[0]):
-            mask = (energy <= high[b]) & (energy >= low[b])
-            piece = energy[mask]
-            bins[b] = np.sum(
-                0.5 * (total[mask][:-1] + total[mask][1:]) * np.log(piece[:-1] / piece[1:])
-            )
-        out[region] = bins
+        out[region] = bin_integrals(problem.energy, total, low, high)
     return out
 
 
@@ -148,7 +156,7 @@ def compare(case, problem, eigen, composition, volume):
         ours = bins[region]
         mean = np.array(tallied["flux"])
         std = np.array(tallied["flux_std"])
-        t = std > 0
+        t = (std > 0) & (std < 0.3 * mean)  # a bin of one or two twin events is noise
         z = (ours[t] - mean[t]) / std[t]
         print(
             f"  flux {region:7s} {t.sum()} bins: rms z {np.sqrt(np.mean(z**2)):.2f}, "

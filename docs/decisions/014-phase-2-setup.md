@@ -25,9 +25,15 @@ needs a full-order reference: pointwise energy × 1D space × angle.
   looser than Phase 1's 0D gate because 1D adds spatial and angular discretization, and Phase 1's
   inelastic, thermal and probability-table physics stays at order 0 (decision 012). Probability
   tables stay off in both codes.
-- **Grid:** the rank ladder runs on the 1% grid (rtol 1e-2) with the Legendre form
-  (`legendre=(8, 1.0)`). The UO2 pin is repeated on the 0.1% grid to check that the coarser grid
-  does not understate rank. The exact form is spot-checked on the first case.
+- **Grid:**
+  - The twin comparison (study 09) runs on decision 010's grid: rtol 1e-3, subdivide 2. On the 1%
+    grid without subdivision the SFR cell came out 232 pcm off, all of it a softer spectrum. That
+    is study 04's 0D finding for 1% grids, not a transport error.
+  - The rank ladder runs on the 1% grid (rtol 1e-2), where the rank is a property of our own
+    reference rather than an accuracy claim. The UO2 pin is repeated on decision 010's grid to
+    check that the coarser grid does not understate rank.
+  - Both use the Legendre form (`legendre=(8, 1.0)`). The exact form is spot-checked on the first
+    case.
 - **Rank metric:** as in study 00, the best rank-M truncation of our own reference in the weighted
   norm (lethargy × volume × angle), separated as (x,Ω) × E and also for the scalar flux. The error
   is the worst per-cell capture or fission rate error over the nuclide-cell pairs that carry at
