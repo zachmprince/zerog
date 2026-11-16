@@ -47,6 +47,13 @@ needs a full-order reference: pointwise energy × 1D space × angle.
 ## Consequences
 
 - Temperatures are tabulated points only. Between-point temperatures are Phase 3's.
+- **Study 09 outcome:**
+  - Every k passes (−30, +16 and +11 pcm), and so do all SFR rates.
+  - In the PWR cells, H1 capture in the water fails: +0.56% in the cylinder and +1.25% in the
+    slab. Free-gas and S(alpha, beta) scattering are isotropic (order 0), so hydrogen's lab
+    anisotropy is missing below about 2 keV.
+  - Accepted (2026-11-15): the gap is recorded as a limit of the reference, and the rank ladder
+    goes ahead. Thermal anisotropy is needed before Phase 6 gates pin powers.
 - A union grid over several materials is larger than any single mix's grid, so each case reports
   its N_E.
 - Disk use is O((cells × angles)²) per case for the Gram matrices, a few hundred MB at most. It
