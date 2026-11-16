@@ -14,7 +14,7 @@ Orders above zero enter as pseudo-terms with transfer rows (build_operators, ord
 from dataclasses import dataclass, field
 
 import numpy as np
-from numba import njit
+from numba import njit, prange
 
 from zerog.energy.elastic import (
     LEGENDRE_MIN_ALPHA,
@@ -522,11 +522,7 @@ def _light_window(
     return legendre_combine(span_sum, c * target / bottom, d, order, binomial, scratch)
 
 
-# Cached, but Numba's cache only notices changes to this file, and a cached _march would keep
-# running an old callee from elastic.py, urr.py or space/; _forget_stale_march drops it when they
-# change.
-@njit(error_model="numpy", cache=True)
-def _march(
+def _march_py(
     energy,
     removal,
     scatter,
@@ -695,9 +691,18 @@ def _march(
         if not elastic[p]:
             continue
         if separable and active[t]:
-            slot[p] = n_slots
-            n_slots += 1
+            # The tree's size follows every anisotropic term, so trees in use keep their layout,
+            # but a pair whose Legendre form covers every window never reads or adds to a tree,
+            # and gets none: at 244k nodes each is 17 MB, gigabytes over a lattice's pairs.
             tree_panels = max(tree_panels, term_reach[t])
+            covered = (
+                alpha[t] >= LEGENDRE_MIN_ALPHA
+                and legendre_switch[t] > 0.0
+                and alpha[t] * legendre_switch[t] >= energy[0]
+            )
+            if not covered:
+                slot[p] = n_slots
+                n_slots += 1
         if separable and active[t] and alpha[t] >= LEGENDRE_MIN_ALPHA and legendre_switch[t] > 0.0:
             legendre_slot[p] = n_legendre
             n_legendre += 1
@@ -743,11 +748,20 @@ def _march(
     previous_start = np.full(n_legendre, -1, dtype=np.int64)
     top_block = np.full(n_legendre, -1, dtype=np.int64)
     top_panel = np.zeros(n_legendre, dtype=np.int64)
-    part_a = np.zeros(n_moments)
-    part_b = np.zeros(n_moments)
-    upper_sum = np.zeros(n_moments)
-    span_sum = np.zeros(n_moments)
-    scratch = np.zeros(6 * (order + 1))
+    # Scratch for the Legendre windows, one row per cell so that cells can run in parallel.
+    part_a_all = np.zeros((n_cells, n_moments))
+    part_b_all = np.zeros((n_cells, n_moments))
+    upper_sum_all = np.zeros((n_cells, n_moments))
+    span_sum_all = np.zeros((n_cells, n_moments))
+    scratch_all = np.zeros((n_cells, 6 * (order + 1)))
+    # Pairs are grouped by cell: cell x holds pairs cell_start[x] .. cell_start[x + 1] - 1.
+    cell_start = np.zeros(n_cells + 1, dtype=np.int64)
+    for p in range(n_pairs):
+        if p > 0 and pair_cell[p] < pair_cell[p - 1]:
+            raise ValueError("pairs must be grouped by cell, in increasing cell order")
+        cell_start[pair_cell[p] + 1] += 1
+    for x in range(n_cells):
+        cell_start[x + 1] += cell_start[x]
     binomial = np.zeros((order + 1, order + 1))
     for a in range(order + 1):
         binomial[a, 0] = 1.0
@@ -879,178 +893,188 @@ def _march(
             rhs[x] = source[x, k]
             sig_cell[x] = streaming
             own_cell[x] = 0.0
-        for p in range(n_pairs):
-            t = pair_term[p]
-            x = pair_cell[p]
-            cell_flux = flux[x, 0]
-            jt = band_of[t]
-            # A banded term takes the band path where its tables apply at this node or the last.
-            split = banded and jt >= 0 and (in_now[jt] or in_before[jt])
-            if split:
-                for c in range(n_comb):
-                    d_band[c] += d_removal[p] * tot_now[jt, c]
-            else:
-                lhs[x] += d_removal[p] * removal[t, k]
-                sig_cell[x] += d_removal[p] * removal[t, k]
-            if k == 0 or not elastic[p]:
-                continue
-            sigma = scatter[t]
-            w = weights[k - 1]
-            if k > 1 and energy[k - 1] <= alpha[t] * energy[block_start[p]]:
-                previous_total[p] = running[p, k - 1]
-                running[p, k - 1] = 0.0
-                block_start[p] = k - 1
-            i = 1.0 / energy[k - 1]
-            if split:
-                panel = 0.0
-                for c in range(n_comb):
-                    panel += f_before[c] * (el_before[jt, c] * w[0] + el_now[jt, c] * w[2])
-                known = running[p, k - 1] + i * panel
-            else:
-                panel = cell_flux[k - 1] * (sigma[k - 1] * w[0] + sigma[k] * w[2])
-                known = running[p, k - 1] + i * panel
-            own = i * (sigma[k - 1] * w[1] + sigma[k] * w[3]) if not split else 0.0
-            factor = energy[k] / (1.0 - alpha[t])
-            window = known
-            if alpha[t] > 0.0:
-                edge = energy[k] / alpha[t]
-                if edge < energy[0]:
-                    j = pointer[p]
-                    while energy[j + 1] >= edge:
-                        j += 1
-                    pointer[p] = j
-                    # running[p, j] may belong to the previous block, which still holds its values
-                    # below the node where it ended.
-                    part = _edge_integral(energy, sigma, cell_flux, running[p], j, edge)
-                    window += -part if j >= block_start[p] else previous_total[p] - part
+        for x in prange(n_cells):
+            part_a = part_a_all[x]
+            part_b = part_b_all[x]
+            upper_sum = upper_sum_all[x]
+            span_sum = span_sum_all[x]
+            scratch = scratch_all[x]
+            for p in range(cell_start[x], cell_start[x + 1]):
+                t = pair_term[p]
+                x = pair_cell[p]
+                cell_flux = flux[x, 0]
+                jt = band_of[t]
+                # A banded term takes the band path where its tables apply at this node or the last.
+                split = banded and jt >= 0 and (in_now[jt] or in_before[jt])
+                if split:
+                    for c in range(n_comb):
+                        d_band[c] += d_removal[p] * tot_now[jt, c]
                 else:
-                    window += previous_total[p]
-            ls = legendre_slot[p]
-            if ls >= 0 and k > 1 and energy[k - 1] <= alpha[t] * energy[current_start[ls]]:
-                for q in range(n_moments):
-                    previous[ls, q] = current[ls, q]
-                    current[ls, q] = 0.0
-                previous_start[ls] = current_start[ls]
-                current_start[ls] = k - 1
-            if (
-                ls >= 0
-                and energy[k] / alpha[t] <= legendre_switch[t]
-                and energy[pointer[p]] > cutoff[t]
-            ):
-                extra, extra_own = _legendre_window(
-                    energy,
-                    widths,
-                    k,
-                    sigma,
-                    cell_flux,
-                    alpha[t],
-                    pointer[p],
-                    term_reach[t],
-                    current_start[ls],
-                    previous_start[ls],
-                    current[ls],
-                    previous[ls],
-                    top_sum[ls],
-                    top_block[ls : ls + 1],
-                    top_panel[ls : ls + 1],
-                    own_a[ls],
-                    own_b[ls],
-                    stored[ls],
-                    legendre_b,
-                    tables[t],
-                    tables[t + 1],
-                    table_energy,
-                    binomial,
-                    part_a,
-                    part_b,
-                    upper_sum,
-                    span_sum,
-                    scratch,
-                )
-                own_ready[ls] = k - 1 < term_reach[t]
-                window += extra
-                own += extra_own
-            elif light_slot[p] >= 0 and k > term_reach[t]:
-                extra = _light_window(
-                    energy,
-                    widths,
-                    k,
-                    sigma,
-                    cell_flux,
-                    alpha[t],
-                    pointer[p],
-                    term_reach[t],
-                    cumulative[light_slot[p]],
-                    legendre_b,
-                    tables[t],
-                    tables[t + 1],
-                    table_energy,
-                    binomial,
-                    part_a,
-                    part_b,
-                    span_sum,
-                    scratch,
-                )
-                window += extra
-            elif slot[p] >= 0 and energy[pointer[p]] > cutoff[t]:
-                extra, extra_own = separable_correction(
-                    energy,
-                    k,
-                    sigma,
-                    cell_flux,
-                    alpha[t],
-                    pointer[p],
-                    bottom[t],
-                    widths,
-                    trees[slot[p]],
-                    size,
-                    t,
-                    tables,
-                    table_energy,
-                    points,
-                    mu,
-                    pdf,
-                    shared_cuts,
-                )
-                window += extra
-                own += extra_own
-            elif active[t] and energy[pointer[p]] > cutoff[t]:
-                extra, extra_own, mean = anisotropic_correction(
-                    energy,
-                    k,
-                    sigma,
-                    cell_flux,
-                    alpha[t],
-                    width[t],
-                    pointer[p],
-                    energy[k] / alpha[t] if alpha[t] > 0.0 else np.inf,
-                    cutoff[t],
-                    t,
-                    tables,
-                    table_energy,
-                    points,
-                    mu,
-                    pdf,
-                    peak,
-                )
-                window += extra
-                own += extra_own
-                if alpha[t] > 0.0 and energy[k] / alpha[t] < energy[0] and energy[k] > cutoff[t]:
-                    # The whole window is on the grid and above the cutoff, so this should vanish.
-                    # A window crossing either is truly cut short; see the kernel.
-                    own -= mean * sigma[k]
-            if split:
-                # own holds the anisotropic part only, taken as common to every band.
-                for c in range(n_comb):
-                    band_own = i * (el_before[jt, c] * w[1] + el_now[jt, c] * w[3]) + own
-                    g_band[c] += d_scatter[p] * factor * band_own
-            elif banded:
-                common_own += d_scatter[p] * factor * own
-            else:
-                lhs[x] -= d_scatter[p] * factor * own
-                own_cell[x] += d_scatter[p] * factor * own
-            rhs[x] += d_scatter[p] * factor * window
-            running[p, k] = known  # completed below, once F[k] is known
+                    lhs[x] += d_removal[p] * removal[t, k]
+                    sig_cell[x] += d_removal[p] * removal[t, k]
+                if k == 0 or not elastic[p]:
+                    continue
+                sigma = scatter[t]
+                w = weights[k - 1]
+                if k > 1 and energy[k - 1] <= alpha[t] * energy[block_start[p]]:
+                    previous_total[p] = running[p, k - 1]
+                    running[p, k - 1] = 0.0
+                    block_start[p] = k - 1
+                i = 1.0 / energy[k - 1]
+                if split:
+                    panel = 0.0
+                    for c in range(n_comb):
+                        panel += f_before[c] * (el_before[jt, c] * w[0] + el_now[jt, c] * w[2])
+                    known = running[p, k - 1] + i * panel
+                else:
+                    panel = cell_flux[k - 1] * (sigma[k - 1] * w[0] + sigma[k] * w[2])
+                    known = running[p, k - 1] + i * panel
+                own = i * (sigma[k - 1] * w[1] + sigma[k] * w[3]) if not split else 0.0
+                factor = energy[k] / (1.0 - alpha[t])
+                window = known
+                if alpha[t] > 0.0:
+                    edge = energy[k] / alpha[t]
+                    if edge < energy[0]:
+                        j = pointer[p]
+                        while energy[j + 1] >= edge:
+                            j += 1
+                        pointer[p] = j
+                        # running[p, j] may belong to the previous block, which still holds
+                        # its values below the node where it ended.
+                        part = _edge_integral(energy, sigma, cell_flux, running[p], j, edge)
+                        window += -part if j >= block_start[p] else previous_total[p] - part
+                    else:
+                        window += previous_total[p]
+                ls = legendre_slot[p]
+                if ls >= 0 and k > 1 and energy[k - 1] <= alpha[t] * energy[current_start[ls]]:
+                    for q in range(n_moments):
+                        previous[ls, q] = current[ls, q]
+                        current[ls, q] = 0.0
+                    previous_start[ls] = current_start[ls]
+                    current_start[ls] = k - 1
+                if (
+                    ls >= 0
+                    and energy[k] / alpha[t] <= legendre_switch[t]
+                    and energy[pointer[p]] > cutoff[t]
+                ):
+                    extra, extra_own = _legendre_window(
+                        energy,
+                        widths,
+                        k,
+                        sigma,
+                        cell_flux,
+                        alpha[t],
+                        pointer[p],
+                        term_reach[t],
+                        current_start[ls],
+                        previous_start[ls],
+                        current[ls],
+                        previous[ls],
+                        top_sum[ls],
+                        top_block[ls : ls + 1],
+                        top_panel[ls : ls + 1],
+                        own_a[ls],
+                        own_b[ls],
+                        stored[ls],
+                        legendre_b,
+                        tables[t],
+                        tables[t + 1],
+                        table_energy,
+                        binomial,
+                        part_a,
+                        part_b,
+                        upper_sum,
+                        span_sum,
+                        scratch,
+                    )
+                    own_ready[ls] = k - 1 < term_reach[t]
+                    window += extra
+                    own += extra_own
+                elif light_slot[p] >= 0 and k > term_reach[t]:
+                    extra = _light_window(
+                        energy,
+                        widths,
+                        k,
+                        sigma,
+                        cell_flux,
+                        alpha[t],
+                        pointer[p],
+                        term_reach[t],
+                        cumulative[light_slot[p]],
+                        legendre_b,
+                        tables[t],
+                        tables[t + 1],
+                        table_energy,
+                        binomial,
+                        part_a,
+                        part_b,
+                        span_sum,
+                        scratch,
+                    )
+                    window += extra
+                elif slot[p] >= 0 and energy[pointer[p]] > cutoff[t]:
+                    extra, extra_own = separable_correction(
+                        energy,
+                        k,
+                        sigma,
+                        cell_flux,
+                        alpha[t],
+                        pointer[p],
+                        bottom[t],
+                        widths,
+                        trees[slot[p]],
+                        size,
+                        t,
+                        tables,
+                        table_energy,
+                        points,
+                        mu,
+                        pdf,
+                        shared_cuts,
+                    )
+                    window += extra
+                    own += extra_own
+                elif active[t] and energy[pointer[p]] > cutoff[t]:
+                    extra, extra_own, mean = anisotropic_correction(
+                        energy,
+                        k,
+                        sigma,
+                        cell_flux,
+                        alpha[t],
+                        width[t],
+                        pointer[p],
+                        energy[k] / alpha[t] if alpha[t] > 0.0 else np.inf,
+                        cutoff[t],
+                        t,
+                        tables,
+                        table_energy,
+                        points,
+                        mu,
+                        pdf,
+                        peak,
+                    )
+                    window += extra
+                    own += extra_own
+                    if (
+                        alpha[t] > 0.0
+                        and energy[k] / alpha[t] < energy[0]
+                        and energy[k] > cutoff[t]
+                    ):
+                        # The whole window is on the grid and above the cutoff, so this should
+                        # vanish. A window crossing either is truly cut short; see the kernel.
+                        own -= mean * sigma[k]
+                if split:
+                    # own holds the anisotropic part only, taken as common to every band.
+                    for c in range(n_comb):
+                        band_own = i * (el_before[jt, c] * w[1] + el_now[jt, c] * w[3]) + own
+                        g_band[c] += d_scatter[p] * factor * band_own
+                elif banded:
+                    common_own += d_scatter[p] * factor * own
+                else:
+                    lhs[x] -= d_scatter[p] * factor * own
+                    own_cell[x] += d_scatter[p] * factor * own
+                rhs[x] += d_scatter[p] * factor * window
+                running[p, k] = known  # completed below, once F[k] is known
         m = node_m[k]
         theta = node_theta[k]
         for x in range(n_cells):
@@ -1150,86 +1174,74 @@ def _march(
         if k > 0 and values.shape[0] > 0:
             hat_p = panel_m[k - 1]
             w = rates[k - 1]
-            for p in range(n_pairs):
-                sigma = emission[pair_term[p]]
-                driving = flux[pair_cell[p], pair_order[p]]
-                rate = sigma[k - 1] * (w[0] * driving[k - 1] + w[1] * driving[k]) + sigma[k] * (
-                    w[2] * driving[k - 1] + w[3] * driving[k]
-                )
-                restricted[p, hat_p] += rate * panel_share[k - 1]
-                restricted[p, hat_p + 1] += rate * (1.0 - panel_share[k - 1])
+            for x in prange(n_cells):
+                part_a = part_a_all[x]
+                part_b = part_b_all[x]
+                upper_sum = upper_sum_all[x]
+                span_sum = span_sum_all[x]
+                scratch = scratch_all[x]
+                for p in range(cell_start[x], cell_start[x + 1]):
+                    sigma = emission[pair_term[p]]
+                    driving = flux[pair_cell[p], pair_order[p]]
+                    rate = sigma[k - 1] * (w[0] * driving[k - 1] + w[1] * driving[k]) + sigma[k] * (
+                        w[2] * driving[k - 1] + w[3] * driving[k]
+                    )
+                    restricted[p, hat_p] += rate * panel_share[k - 1]
+                    restricted[p, hat_p + 1] += rate * (1.0 - panel_share[k - 1])
             if k == coarse_index[hat_p + 1]:
                 # Hat hat_p is complete: send its emission, less what the lagged pass already sent.
-                for p in range(n_pairs):
-                    t = pair_term[p]
-                    change = d_scatter[p] * (restricted[p, hat_p] - lagged[p, hat_p])
-                    row_start = starts[t, hat_p]
-                    target = coarse_source[pair_cell[p], pair_order[p]]
-                    for c in range(first[t, hat_p], last[t, hat_p]):
-                        target[c] += change * values[row_start + c - first[t, hat_p]]
+                for x in prange(n_cells):
+                    part_a = part_a_all[x]
+                    part_b = part_b_all[x]
+                    upper_sum = upper_sum_all[x]
+                    span_sum = span_sum_all[x]
+                    scratch = scratch_all[x]
+                    for p in range(cell_start[x], cell_start[x + 1]):
+                        t = pair_term[p]
+                        change = d_scatter[p] * (restricted[p, hat_p] - lagged[p, hat_p])
+                        row_start = starts[t, hat_p]
+                        target = coarse_source[pair_cell[p], pair_order[p]]
+                        for c in range(first[t, hat_p], last[t, hat_p]):
+                            target[c] += change * values[row_start + c - first[t, hat_p]]
         if k > 0:
-            for p in range(n_pairs):
-                if not elastic[p]:
-                    continue
-                t = pair_term[p]
-                cell_flux = flux[pair_cell[p], 0]
-                sigma = scatter[t]
-                w = weights[k - 1]
-                jt = band_of[t]
-                if banded and jt >= 0 and (in_now[jt] or in_before[jt]):
-                    panel = 0.0
-                    for c in range(n_comb):
-                        panel += f_now[c] * (el_before[jt, c] * w[1] + el_now[jt, c] * w[3])
-                    running[p, k] += panel / energy[k - 1]
-                else:
-                    running[p, k] += (
-                        cell_flux[k] * (sigma[k - 1] * w[1] + sigma[k] * w[3]) / energy[k - 1]
-                    )
-                # Windows of nodes below alpha * switch take the Legendre form, and those above
-                # reach no panel below it, so the tree stops there.
-                if (
-                    slot[p] >= 0
-                    and k - 1 < tree_panels
-                    and (legendre_slot[p] < 0 or energy[k - 1] > alpha[t] * legendre_switch[t])
-                ):
-                    moment_tree_add(
-                        trees[slot[p]], size, energy, sigma, cell_flux, moment_weights, k - 1
-                    )
-                lt = light_slot[p]
-                if lt >= 0 and energy[k - 1] > bottom[t]:
-                    for q in range(n_moments):
-                        part_a[q] = 0.0
-                        part_b[q] = 0.0
-                    legendre_panel_moments(
-                        energy,
-                        sigma,
-                        k - 1,
-                        widths[k - 1],
-                        energy[k - 1],
-                        energy[k],
-                        bottom[t],
-                        0.0,
-                        legendre_b,
-                        tables[t],
-                        tables[t + 1],
-                        table_energy,
-                        part_a,
-                        part_b,
-                        scratch,
-                    )
-                    for q in range(n_moments):
-                        cumulative[lt, k, q] = (
-                            cumulative[lt, k - 1, q]
-                            + cell_flux[k - 1] * part_a[q]
-                            + cell_flux[k] * part_b[q]
+            for x in prange(n_cells):
+                part_a = part_a_all[x]
+                part_b = part_b_all[x]
+                upper_sum = upper_sum_all[x]
+                span_sum = span_sum_all[x]
+                scratch = scratch_all[x]
+                for p in range(cell_start[x], cell_start[x + 1]):
+                    if not elastic[p]:
+                        continue
+                    t = pair_term[p]
+                    cell_flux = flux[pair_cell[p], 0]
+                    sigma = scatter[t]
+                    w = weights[k - 1]
+                    jt = band_of[t]
+                    if banded and jt >= 0 and (in_now[jt] or in_before[jt]):
+                        panel = 0.0
+                        for c in range(n_comb):
+                            panel += f_now[c] * (el_before[jt, c] * w[1] + el_now[jt, c] * w[3])
+                        running[p, k] += panel / energy[k - 1]
+                    else:
+                        running[p, k] += (
+                            cell_flux[k] * (sigma[k - 1] * w[1] + sigma[k] * w[3]) / energy[k - 1]
                         )
-                ls = legendre_slot[p]
-                if ls >= 0 and k - 1 < term_reach[t]:
-                    # Banded terms' sigma at k changed with the solve, so their panel is redone.
-                    if not own_ready[ls] or (jt >= 0 and banded):
+                    # Windows of nodes below alpha * switch take the Legendre form, and those above
+                    # reach no panel below it, so the tree stops there.
+                    if (
+                        slot[p] >= 0
+                        and k - 1 < tree_panels
+                        and (legendre_slot[p] < 0 or energy[k - 1] > alpha[t] * legendre_switch[t])
+                    ):
+                        moment_tree_add(
+                            trees[slot[p]], size, energy, sigma, cell_flux, moment_weights, k - 1
+                        )
+                    lt = light_slot[p]
+                    if lt >= 0 and energy[k - 1] > bottom[t]:
                         for q in range(n_moments):
-                            own_a[ls, q] = 0.0
-                            own_b[ls, q] = 0.0
+                            part_a[q] = 0.0
+                            part_b[q] = 0.0
                         legendre_panel_moments(
                             energy,
                             sigma,
@@ -1237,25 +1249,64 @@ def _march(
                             widths[k - 1],
                             energy[k - 1],
                             energy[k],
-                            2.0 * alpha[t] / (1.0 - alpha[t]) * energy[current_start[ls]],
-                            -(1.0 + alpha[t]) / (1.0 - alpha[t]),
+                            bottom[t],
+                            0.0,
                             legendre_b,
                             tables[t],
                             tables[t + 1],
                             table_energy,
-                            own_a[ls],
-                            own_b[ls],
+                            part_a,
+                            part_b,
                             scratch,
                         )
-                    ring = (k - 1) % capacity
-                    for q in range(n_moments):
-                        value = cell_flux[k - 1] * own_a[ls, q] + cell_flux[k] * own_b[ls, q]
-                        stored[ls, ring, q] = value
-                        current[ls, q] += value
-                    own_ready[ls] = False
+                        for q in range(n_moments):
+                            cumulative[lt, k, q] = (
+                                cumulative[lt, k - 1, q]
+                                + cell_flux[k - 1] * part_a[q]
+                                + cell_flux[k] * part_b[q]
+                            )
+                    ls = legendre_slot[p]
+                    if ls >= 0 and k - 1 < term_reach[t]:
+                        # Banded terms' sigma at k changed with the solve, so their panel is redone.
+                        if not own_ready[ls] or (jt >= 0 and banded):
+                            for q in range(n_moments):
+                                own_a[ls, q] = 0.0
+                                own_b[ls, q] = 0.0
+                            legendre_panel_moments(
+                                energy,
+                                sigma,
+                                k - 1,
+                                widths[k - 1],
+                                energy[k - 1],
+                                energy[k],
+                                2.0 * alpha[t] / (1.0 - alpha[t]) * energy[current_start[ls]],
+                                -(1.0 + alpha[t]) / (1.0 - alpha[t]),
+                                legendre_b,
+                                tables[t],
+                                tables[t + 1],
+                                table_energy,
+                                own_a[ls],
+                                own_b[ls],
+                                scratch,
+                            )
+                        ring = (k - 1) % capacity
+                        for q in range(n_moments):
+                            value = cell_flux[k - 1] * own_a[ls, q] + cell_flux[k] * own_b[ls, q]
+                            stored[ls, ring, q] = value
+                            current[ls, q] += value
+                        own_ready[ls] = False
         for c in range(n_comb):
             f_before[c] = f_now[c]
     return flux, diagonal, restricted, shield
+
+
+# Cached, but Numba's cache only notices changes to this file, and a cached _march would keep
+# running an old callee from elastic.py, urr.py or space/; _forget_stale_march drops it when they
+# change. Compiled serially, prange is range. A parallel build (parallel=True, prange over cells)
+# was 5 times slower on a 9-cell pin cell: each cell's work at a node is microseconds, less than
+# starting a parallel region, which the march does four times per node. Parallelism belongs
+# outside the march (independent cases, or batched modes).
+_march = njit(error_model="numpy", cache=True)(_march_py)
 
 
 def _forget_stale_march():

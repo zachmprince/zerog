@@ -96,7 +96,7 @@ def angular_path(psi, wu, weight, cell, volume, xs, mask, bands=None, max_modes=
     of (cells) booleans, the cells each reaction is gated in. bands is a list of energy index
     arrays, one band of everything by default. Returns S (pooled singular values, largest first),
     l2 (the relative norm left out after M modes), cell (the worst gated per-cell rate error after
-    M modes) and total (the worst error in a reaction's volume total).
+    M modes), total (the worst error in a reaction's volume total) and band (each mode's band).
     """
     psi = np.asarray(psi, dtype=float)
     psi = psi.reshape(psi.shape[0], -1)
@@ -107,22 +107,29 @@ def angular_path(psi, wu, weight, cell, volume, xs, mask, bands=None, max_modes=
     if weight.shape != (psi.shape[1],) or cell.shape != weight.shape:
         raise ValueError(f"weight and cell must hold one value per entry, {psi.shape[1]}")
     bands = [np.arange(psi.shape[0])] if bands is None else [np.asarray(b) for b in bands]
-    values, contributions, energy_total = [], [], 0.0
-    for index in bands:
+    values, contributions, energy_total, labels = [], [], 0.0, []
+    for b, index in enumerate(bands):
         s, total, c = _band_modes(psi, index, wu, weight, cell, volume, xs, max_modes, chunk)
         values.append(s[: c.shape[0]])
         contributions.append(c)
+        labels.append(np.full(c.shape[0], b))
         energy_total += total
     s_all = np.concatenate(values)
     c_all = np.concatenate(contributions, axis=0)
     order = np.argsort(-s_all, kind="stable")
     s_all = s_all[order]
+    band_of_mode = np.concatenate(labels)[order]
     cumulative = np.cumsum(c_all[order], axis=0)
+    # phi per cell, in chunks: a full weighted copy of psi would double its memory.
+    gather = np.zeros((weight.shape[0], volume.shape[0]))
+    gather[np.arange(weight.shape[0]), cell] = weight / volume[cell]
     phi = np.zeros((psi.shape[0], volume.shape[0]))
-    np.add.at(phi.T, cell, (psi * weight[None, :]).T)
-    phi /= volume[None, :]
+    for a in range(0, psi.shape[0], chunk):
+        phi[a : a + chunk] = psi[a : a + chunk] @ gather
     reference = [(wu[:, None] * sigma * phi).sum(axis=0) for sigma in xs]
-    return _errors(s_all, energy_total, cumulative, reference, mask, volume)
+    out = _errors(s_all, energy_total, cumulative, reference, mask, volume)
+    out["band"] = band_of_mode  # the band each pooled mode came from
+    return out
 
 
 def scalar_path(flux, wu, volume, xs, mask, bands=None):
