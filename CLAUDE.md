@@ -6,7 +6,26 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ZeroG is a research code for a deterministic full-core neutron transport solver with **no multigroup library**. The angular flux is a PGD (proper generalized decomposition) expansion ψ(x,Ω,E) ≈ Σₘ Xₘ(x,Ω) εₘ(E), with the energy modes εₘ on a pointwise grid built directly from evaluated nuclear data. It starts with PWR benchmarks but must assume nothing LWR-specific (SFR cases are an early second target: no thermal spectrum, square lattices or water assumptions in core code).
 
-Phase 0 and Phase 1 are closed. `src/zerog/data/` holds the nuclear data readers and union grid, and `src/zerog/energy/` the 0D energy subproblem (`subproblem.solve_energy`): elastic, inelastic, thermal (free gas, S(α,β)), fission, probability-table bands and Legendre orders, with `mix.build_mix` and `eigen.solve_k` around it. `docs/decisions/012-phase-1-close.md` lists the gate results and the limits Phase 2 inherits. Study 08 and `docs/decisions/013-energy-solver-speed.md` then made the solver 5 to 10 times faster: exactly by default, and with an opt-in Legendre form of the anisotropic window (`build_mix(..., legendre=(8, 1.0))`) held to an error budget against the exact path. The 10 s speed target is still unmet. `space/`, `pgd/` and `mesh/` are still empty. The development plan lives in `Pointwise-Energy PGD Transport Development Plan.md` in the repo root. It is deliberately **untracked and not in `.gitignore`**; never `git add -A` blindly, and never commit it.
+Phases 0, 1 and 2 are closed; Phase 3 (operator separability) is next.
+
+- **Phase 1:** `src/zerog/data/` holds the nuclear data readers and union grid. `src/zerog/energy/` holds the 0D energy subproblem (`subproblem.solve_energy`): elastic, inelastic, thermal (free gas, S(α,β)), fission, probability-table bands and Legendre orders, with `mix.build_mix` and `eigen.solve_k` around it. Gate results are in `docs/decisions/012-phase-1-close.md`.
+- **Solver speed (study 08, decision 013):** the solver is 5 to 10 times faster, exact by default. An opt-in Legendre form of the anisotropic window (`legendre=(8, 1.0)`) is held to an error budget against the exact path. The 10 s speed target is still unmet.
+- **Phase 2's full-order 1D reference:**
+  - The march (`subproblem._march`) runs over (cell, term) pairs, with a per-node geometry stage: 0D, slab (`space/slab.py`: step characteristics, double-Gauss S_N, P_L) or annular cylinder (`space/cylinder.py`: MOC, white boundary, isotropic).
+  - `space/reference.py` builds slab and cylinder spaces and solves fixed-source and k problems.
+  - `mix.build_problem` assembles several materials and temperatures on one union grid.
+  - `analysis/rank.py` does the SVD truncation paths.
+  - The 0D subproblem stays bit-identical to Phase 1's. Check any kernel change against a saved regression baseline.
+- **Phase 2 verdict (`docs/decisions/015-phase-2-close.md`):** conditional go.
+  - Pins need 28 to 68 modes for 0.1% rates.
+  - Rank grows at least linearly with distinct pin types (27 to 208 modes for 1 to 6 types), so Phase 6 must localize.
+  - Hydrogen's thermal scattering is still isotropic (study 09: H1 capture in water 0.5–1.3% high).
+- **Practical limits:**
+  - Parallelizing over cells inside the march is slower; run independent cases in parallel instead.
+  - Builds over many nuclides need `build_problem(workers=...)`, `ZEROG_BUILD_WORKERS` in study scripts, to stay in memory.
+- `pgd/` and `mesh/` are still empty.
+
+The development plan lives in `Pointwise-Energy PGD Transport Development Plan.md` in the repo root. It is deliberately **untracked and not in `.gitignore`**; never `git add -A` blindly, and never commit it.
 
 ## Commands
 
@@ -22,16 +41,16 @@ pixi run ruff format             # format (also: pixi run fmt)
 
 Nuclear data comes from the `OPENMC_CROSS_SECTIONS` env var (ENDF/B-VIII.0 HDF5 library) and is never committed. GitHub access from WSL is HTTPS via `gh` (installed in `~/.local/bin`).
 
-## Architecture (planned)
+## Architecture
 
 One package, `zerog`, with a module per PGD subproblem:
 
-- `data/`: OpenMC HDF5 reader, union energy grid, temperature interpolation, S(α,β), unresolved-range probability tables
-- `energy/`: 0D slowing-down/thermalization solve (the PGD energy subproblem), kernel Legendre moments (built in Phase 1)
-- `space/`: 1D reference transport, DG-FEM S_N (the PGD spatial subproblem, one-group)
-- `pgd/`: driver, subproblem coupling, update step, eigenvalue iteration
-- `mesh/`: Gmsh/meshio input, composition and temperature fields per element
-- `analysis/`: SVD rank tools, error metrics
+- `data/`: OpenMC HDF5 reader, union energy grid, temperature interpolation, S(α,β), unresolved-range probability tables (built)
+- `energy/`: 0D slowing-down/thermalization solve (the PGD energy subproblem), kernel Legendre moments, and the march over (cell, term) pairs that the 1D reference runs on (built)
+- `space/`: 1D reference transport, slab and annular cylinder (built); DG-FEM S_N, the PGD spatial subproblem, one-group (planned)
+- `pgd/`: driver, subproblem coupling, update step, eigenvalue iteration (planned)
+- `mesh/`: Gmsh/meshio input, composition and temperature fields per element (planned)
+- `analysis/`: twin comparison and SVD rank tools (built), error metrics
 
 Outside the package: `studies/NN-name/` (each answers one question; README with question, method, result, decision), `benchmarks/` (OpenMC twin models and cached reference results), `docs/decisions/` (one short record per decision).
 
