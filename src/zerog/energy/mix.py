@@ -168,13 +168,16 @@ def build_problem(
     orders=0,
     angle_tolerance=ANGLE_TOLERANCE,
     legendre=None,
+    workers=None,
 ):
     """Assemble materials {material: (label, {name: atoms/b-cm})} on one union grid.
 
     Each distinct (nuclide, label) is one term, in order of first appearance, so a nuclide at two
     temperatures is two terms. sab maps a nuclide to its S(alpha, beta) table, taken at each of its
     terms' labels. The other arguments are as for build_mix. The macroscopic grid (curves =
-    "macroscopic") holds one composition only, so it takes a single material.
+    "macroscopic") holds one composition only, so it takes a single material. workers caps the
+    inelastic and thermal kernel builds' process pools (by default up to the CPU count): forked
+    workers grow as they touch the parent's pages, and a build over many nuclides peaked at 29 GB.
     """
     keys, rows = [], []
     for label, densities in materials.values():
@@ -225,9 +228,9 @@ def build_problem(
     names = [n for n, _ in keys]
     order_rows = _order_rows(names, terms, energy, coarse, orders) if orders else None
     inelastic = [(n, label, awr(n)) for n, label in keys]
-    kernels = build_inelastic(inelastic, energy, coarse, cache=cache)
+    kernels = build_inelastic(inelastic, energy, coarse, cache=cache, workers=workers)
     if thermal:
-        kernels = build_thermal(specs, energy, kernels, cache=cache)
+        kernels = build_thermal(specs, energy, kernels, cache=cache, workers=workers)
     fission = build_fission(keys, energy, coarse, top)
     ops = build_operators(
         energy,

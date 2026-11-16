@@ -33,7 +33,7 @@ from zerog.energy.fission import production_rates  # noqa: E402
 from zerog.energy.grid import panel_rate  # noqa: E402
 from zerog.energy.mix import build_problem  # noqa: E402
 from zerog.space.reference import cylinder_space, slab_space, solve_k_space  # noqa: E402
-from zerog.space.slab import REFLECTIVE  # noqa: E402
+from zerog.space.slab import REFLECTIVE, VACUUM  # noqa: E402
 
 TWINS = HERE.parents[2] / "benchmarks" / "06-pin-cells"
 RESULTS = HERE.parent / "results"
@@ -42,7 +42,11 @@ CACHE = os.environ.get("ZEROG_KERNEL_CACHE")
 
 def build(case, rtol, legendre, orders, subdivide=2):
     spec = CASES[case]
-    materials = {name: (spec["label"], dens) for name, dens in spec["materials"].items()}
+    # A material is {nuclide: density} at the case's label, or (label, {nuclide: density}).
+    materials = {
+        name: value if isinstance(value, tuple) else (spec["label"], value)
+        for name, value in spec["materials"].items()
+    }
     return build_problem(
         materials,
         energy_min=spec["energy_min"],
@@ -52,6 +56,9 @@ def build(case, rtol, legendre, orders, subdivide=2):
         cache=CACHE,
         legendre=legendre,
         orders=orders,
+        workers=int(os.environ["ZEROG_BUILD_WORKERS"])
+        if "ZEROG_BUILD_WORKERS" in os.environ
+        else None,
     )
 
 
@@ -63,8 +70,9 @@ def space_of(case, problem, orders, sn, rings, polar):
     edges = np.array(edges)
     if spec["geometry"] == "slab":
         dx = np.diff(np.concatenate([[0.0], edges]))
+        right = VACUUM if spec["boundary"] == "vacuum" else REFLECTIVE
         space, d_r, d_s = slab_space(
-            composition, dx, sn=sn, left=REFLECTIVE, right=REFLECTIVE, orders=orders
+            composition, dx, sn=sn, left=REFLECTIVE, right=right, orders=orders
         )
         return space, d_r, d_s, composition, dx
     if orders:
