@@ -1,6 +1,6 @@
 # Study 11: temperature separability of the operator
 
-Status: in progress (M1 to M3 done; M4 next). The setup is
+Status: in progress (M1 to M4 done; M5 next). The setup is
 [decision 016](../../docs/decisions/016-phase-3-setup.md).
 
 ## Question
@@ -203,6 +203,66 @@ reviewed by `physics-reviewer` and then gated by band).
   - The fluxes are 0D spectra with a narrow-resonance factor, not transport fluxes (M6).
   - The cost compares against 1D node solves only. The timings are single runs on this machine
     (best of 3–5) and noisy at the 10 ms scale.
+
+**M4: POD and DEIM of macroscopic cross sections** (`scripts/deim.py`, `results/deim.json`;
+211 s, 16.8 GB peak).
+
+- **Method.** The alternative to per-nuclide terms is to separate each material's macroscopic
+  Σ(E, T) directly. That loses the Nₖ(x) structure.
+  - **Snapshots.** Each composition's macroscopic total, elastic, capture and fission are built
+    on one union grid, at every library temperature:
+    - study 10's four PWR fuels, 300–1500 K, on 848,087 nodes;
+    - the SFR core with its fuel at 600–2000 K and its sodium and steel at their reference
+      temperature, above 50 eV, on 478,276 nodes.
+  - **Held-out temperatures.** Training and held-out temperatures are M2's. Each held-out
+    temperature stands for a ring of any profile, such as a 10-ring pin from 1400 to 650 K.
+  - **Coefficients.** The differences from T_ref are separated in M2's weighted norm. Held-out
+    curves are rebuilt from r modes, with coefficients found three ways:
+    - by splines in √T (M2's form);
+    - by weighted projection of the exact curves, which is the best r modes can do;
+    - by DEIM, which takes r greedy interpolation points in (reaction, energy) where the exact
+      curves are evaluated.
+  - **Joint basis.** One basis also covers all four fuels' training snapshots, with projection
+    and DEIM.
+  - **Gate.** M3's: material rates within 0.1% for the spectrum and narrow-resonance fluxes, in
+    every decade band with at least 1% of the rate.
+- **Results** (modes for 0.1%; terms = bases + modes):
+
+| Composition | M3 per nuclide: bases + modes | POD, splines | POD, projection | DEIM | Terms, M3 / POD / DEIM |
+| --- | --- | --- | --- | --- | --- |
+| UO2 | 3 + 8 | 5 | 5 | 11 | 11 / 6 / 12 |
+| MOX | 7 + 14 | 4 | 4 | 4 | 21 / 5 / 5 |
+| Gadolinia | 10 + 15 | 4 | 4 | 3 | 25 / 5 / 4 |
+| Burned | 13 + 17 | 4 | 4 | 7 | 30 / 5 / 8 |
+| SFR core | 12 + 5 | 2 | 2 | 2 | 17 / 3 / 3 |
+| Four PWR fuels, joint basis | 21 + 28 | — | 14–15; gadolinia not within 30 | 30; MOX and gadolinia not within 30 | 49 / over 34 / over 34 |
+
+- **Findings.**
+  - **One composition.** A macroscopic basis needs 4–5 modes for any PWR fuel and 2 for the SFR
+    core. U238's Doppler change dominates each, so the macroscopic singular values fall like
+    U238's. Splines in √T give the same counts as the best projection, with errors at most about
+    1.5 times projection's, so M2's coefficient form costs no modes.
+  - **DEIM** matches projection up to 4–5 modes, then stalls at errors of 1–4 × 10⁻³ in UO2 and
+    burned fuel. Its count at 0.1% there is 7–11, and it isn't monotone in r. Its interpolation
+    points come from the norm, not from the band rates.
+  - **More compositions.** With four fuels the joint basis needs 14–15 modes by projection and
+    doesn't reach 0.1% for gadolinia within 30. The gadolinia rates are far off at 1–3 modes
+    (errors up to 17 times the rate), because a basis dominated by the UO2-like fuels misplaces
+    gadolinia's own changes. I didn't trace which band rate it is. The basis grows with the
+    number of distinct compositions, as study 10's space-energy rank did with pin types (decision
+    015).
+  - **Verdict.** Per-composition POD is 2 to 6 times cheaper in terms than M3's per-nuclide form,
+    but only for a fixed handful of compositions. Burnup makes every element's composition
+    distinct, and then only the per-nuclide form stays exact in Nₖ(x). M3's counts are small, so
+    **DEIM is not needed as a fallback.** It also behaved worse than projection or splines here.
+    A macroscopic term per fixed composition remains an option for unburned regions (fresh fuel,
+    reflectors) if M6 finds the term count costly.
+- **Limits.**
+  - The SFR snapshots vary the fuel temperature only, with coolant and steel at their reference.
+  - The joint basis uses each composition's own reaction norms, with the snapshots stacked
+    unweighted.
+  - DEIM here is the classical greedy point choice, without oversampling (gappy POD), which might
+    stabilize it.
 
 ## Decision
 
