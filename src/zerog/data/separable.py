@@ -110,7 +110,7 @@ def reconstruct(modes, temperature, n_modes=None):
     return modes.base[None] + np.einsum("mt,mre->tre", a, modes.delta[:m])
 
 
-def _error_path(modes, curves, temperatures, flux):
+def rate_error_path(modes, curves, temperatures, flux):
     """Relative rate errors for 0 .. n_modes modes, as (modes + 1, spectra, T, reactions).
 
     Rates are linear in the modes, and the splines act row by row, so the first m modes' rate is
@@ -140,7 +140,7 @@ def rate_errors(modes, curves, temperatures, flux, n_modes):
     ones; flux is (spectra, E) per unit lethargy. Returns (spectra, T, reactions), zero where the
     exact rate is zero.
     """
-    return _error_path(modes, curves, temperatures, flux)[n_modes]
+    return rate_error_path(modes, curves, temperatures, flux)[n_modes]
 
 
 def rates(modes, curves, flux):
@@ -155,7 +155,7 @@ def modes_for(modes, curves, temperatures, flux, tolerance, include=None):
     temperature and spectrum, and stays so for every larger count. None if no count reaches it.
     include, a boolean (spectra, T, reactions), limits the worst to those rates, such as bands
     carrying a share of a reaction's rate. Also returns the worst error for each count."""
-    path = np.abs(_error_path(modes, curves, temperatures, flux))
+    path = np.abs(rate_error_path(modes, curves, temperatures, flux))
     if include is not None:
         path = path * np.asarray(include, dtype=bool)[None]
     worst = path.reshape(path.shape[0], -1).max(axis=1)

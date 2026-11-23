@@ -1,6 +1,6 @@
 # Study 11: temperature separability of the operator
 
-Status: in progress (M1 and M2 done; M3 next). The setup is
+Status: in progress (M1 to M3 done; M4 next). The setup is
 [decision 016](../../docs/decisions/016-phase-3-setup.md).
 
 ## Question
@@ -131,6 +131,78 @@ reviewed by `physics-reviewer` and then gated by band).
   - The thermal kernels' temperature dependence is M5's.
   - Whether a solve reproduces rates in a heterogeneous pin with a real temperature profile is
     M6's check.
+
+**M3: terms per composition, zones and cost** (`scripts/terms.py`, `results/terms.json`;
+`scripts/cost.py`, `results/cost.json`).
+
+- **Method.** A material needs fewer modes than M2's per-nuclide counts: a minor nuclide's whole
+  Doppler change can sit far below 0.1% of the material's rate.
+  - Each material (study 10's four fuels, water, Zr, the homogenized SFR core) gets the fewest
+    modes per nuclide that keep its *macroscopic* total, elastic, capture and fission rates within
+    the tolerance. The check covers every held-out temperature and every decade band carrying at
+    least 1% of the material's rate.
+  - Nuclides are separated as in M2 (same ranges and temperatures), on the union of their grids
+    and the material's reference grid.
+  - Fluxes: the material's 0D spectrum and, for PWR fuel, that spectrum times a narrow-resonance
+    factor Σₑ/(Σₜ+Σₑ) on the fuel's own total, with Σₑ = 1/(2r) for a 0.41 cm pellet.
+  - Errors are bounded by Σₖ Nₖ maxₜ |errorₖ|, so opposite signs cannot cancel. Modes go
+    greedily: the nuclide with the largest share of the worst rate's error gains one.
+  - An assembly counts distinct (nuclide, range) pairs, each with the most modes any of its
+    materials needs. Terms = bases + modes.
+- **Counts** (0.1% material rates; "own" is M2's per-nuclide count summed):
+
+| Assembly | Bases | Modes, own 0.1% | Modes, 1% | **Modes, 0.1%** | **Terms** |
+| --- | --- | --- | --- | --- | --- |
+| UO2 pin (fuel, Zr, water) | 6 | 13 | 6 | 10 | **16** |
+| MOX pin | 10 | 26 | 8 | 16 | 26 |
+| Gadolinia pin | 13 | 36 | 9 | 17 | 30 |
+| Burned pin | 16 | 44 | 8 | 19 | 35 |
+| PWR lattice, all four fuels | 24 | 71 | 15 | 30 | **54** |
+| SFR core (homogenized) | 12 | 29 | 2 | 5 | **17** |
+
+- **Who needs modes.**
+  - U238 keeps all 5 in every PWR fuel, and 3 in the SFR core.
+  - Pu240 needs 3 and the other major actinides 1–2.
+  - Most gadolinium isotopes, fission products, U235 in MOX and the SFR's sodium and steel need
+    none: their Doppler change is below 0.1% of their material's rate.
+  - H1 keeps 1, which comes from free-gas elastic below 50 eV (M5's range).
+  - The worst material rate at these counts is 0.02–0.10% (`results/terms.log`).
+- **Zones (the kill criterion).** Today's path makes one term per (nuclide, temperature), so a
+  pin with Z fuel temperatures has 3Z + 3 terms (UO2) and 13Z + 3 (burned). The separable count
+  stays fixed at 16 and 35:
+  - The modes are trained over the whole range and checked at held-out temperatures between
+    training points. Any temperature in the range costs a spline evaluation, not a term.
+  - Study 10's 3-zone profile pin already has 11 terms, since O16 at 600 K is shared by the rim
+    and the water. A 10-ring profile would have up to 33 against 16, and a continuous field one
+    set per element.
+  - The term count does not grow with zones. **The kill criterion does not trigger.**
+- **Cost.** A PGD enrichment collapses each term's curves against the new energy mode and every
+  earlier one, once: (terms × 4, N_E) @ (N_E, M). Each element then sums over terms, with the
+  splines aᵣ(T) at its temperature.
+  - The collapse takes 2–8 ms at M = 1 and 16–100 ms at M = 30–70 on the pin's 173,295 nodes. On
+    the 6-type lattice's 352,773 nodes it takes 4–15 ms and 45–150 ms (16–54 terms).
+  - The per-element sum costs about 0.5 µs per element at 54 terms: 10 ms for 10⁴ elements and
+    0.5 s for 10⁶.
+  - One-group node solves to convergence (scattering ratio 0.9) take 0.19 ms for study 10's pin
+    cylinder and 0.68 ms for its 72-cell S16 slab.
+  - **Against a 1D node solve the collapse is 10 to 200 times more expensive, not a small
+    fraction.** That is a property of 1D, not of separability. Per term, the collapse costs the
+    same as today's isothermal path. Separability costs 16/6 = 2.7 times the terms of an
+    isothermal UO2 pin and 54/24 = 2.3 times for the lattice, and it removes growth with zones.
+  - The collapse doesn't depend on the mesh, while a spatial solve grows with it. The slab costs
+    about 9 µs per cell at S16, so the collapse falls below 10% of a solve somewhere near 3 × 10⁴
+    cells. That is an estimate. The real comparison needs Phase 6's 2D or 3D spatial solver.
+- **For M6.** Base and modes of one nuclide share its elastic kernel, and above the thermal range
+  that kernel does not depend on T. A cell's (or a PGD energy subproblem's) emission can therefore
+  fold them into one effective σₛ, Nₖ(σₛ,base + Σᵣ aᵣ Δσₛ,ᵣ), before the kernel, at O(N_E × rₖ).
+  The march then runs over (cell, nuclide) pairs, as many as today, and not over (cell, term)
+  pairs.
+- **Limits.**
+  - The sum of absolute errors is conservative, and the greedy allotment is not guaranteed to be
+    the fewest modes.
+  - The fluxes are 0D spectra with a narrow-resonance factor, not transport fluxes (M6).
+  - The cost compares against 1D node solves only. The timings are single runs on this machine
+    (best of 3–5) and noisy at the 10 ms scale.
 
 ## Decision
 
