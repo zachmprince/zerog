@@ -1,6 +1,6 @@
 # Study 11: temperature separability of the operator
 
-Status: in progress (M1 to M4 done; M5 next). The setup is
+Status: in progress (M1 to M5 done; M6 next). The setup is
 [decision 016](../../docs/decisions/016-phase-3-setup.md).
 
 ## Question
@@ -263,6 +263,65 @@ reviewed by `physics-reviewer` and then gated by band).
     unweighted.
   - DEIM here is the classical greedy point choice, without oversampling (gappy POD), which might
     stabilize it.
+
+**M5: thermal kernels over temperature** (`scripts/thermal.py`, `results/thermal.json`; 908 s,
+22.7 GB peak).
+
+- **Method.** Below a term's thermal top the kernel itself depends on T. Free gas depends on it
+  through kT, and S(α,β) through its tables.
+  - **The matrix separated.** Each case's emission matrix M[j, i] = σ̄ⱼ R[j, i] is separated over
+    T:
+    - R is the term's thermal rows on the coarse hats (`thermal_transfer`, per neutron);
+    - σ̄ⱼ is the hat's average emission cross section.
+  - **Hats.** Grids come from `thermal_coarse` at the range's lowest temperature, with du ≥ 0.002,
+    giving 2,951–5,254 hats.
+  - **Fixed top.** The free-gas top is fixed at its threshold times kT at the range's top, so the
+    matrix keeps one shape. OpenMC moves the top with T.
+  - **Coefficients.** Training and held-out temperatures, the SVD and the splines in √T are M2's.
+    Differences are weighted by the incoming rate φⱼ duⱼ, with φ the 0D UO2 PWR spectrum.
+  - **Gate.** Every held-out transfer rate within the tolerance, where a rate is the sum over an
+    incoming decade band and an outgoing decade band. Blocks carrying at least 1% of the emission
+    count, and so do the whole emission and the upscatter.
+  - **Missing H1 temperatures.** H in H₂O's 524, 574 and 624 K tables have no H1 library
+    temperature. H1's elastic cross section there, which only enters above 10 eV, is interpolated
+    linearly between its 10 K neighbours.
+- **Results:**
+
+| Case | Kernel | T (K), training points | Hats | Largest change in a block rate | Modes, 1% | **Modes, 0.1%** |
+| --- | --- | --- | --- | --- | --- | --- |
+| H in H₂O | S(α,β) below 10 eV, free gas to 2.2 keV | 500–650, 4 | 5,254 | 19% | 1 | **None (0.31% floor)** |
+| O16 in water | free gas | 500–650, 4 | 2,951 | 12% | 1 | 2 |
+| Zr90, cladding | free gas | 550–750, 11 | 2,984 | 10% | 1 | 2 |
+| O16 in fuel | free gas | 300–1500, 25 | 3,573 | 61% | 3 | 5 |
+| U235 in fuel | free gas | 300–1500, 25 | 3,573 | 46% | 3 | 4 |
+| U238 in fuel | free gas | 300–1500, 25 | 3,573 | 46% | 3 | 4 |
+
+- **Free gas** separates as well as the cross sections do: 2 modes over a coolant range and 4–5
+  over the fuel's 300–1500 K, for 0.1% band-to-band transfer rates.
+- **H in H₂O** reaches 1% with 1 mode, but no count reaches 0.1%. Its four training tables, 50 K
+  apart, allow 3 modes at most. A diagnostic (one run, not kept as a script) separated the causes:
+  - **Projection:** the exact held-out matrices projected onto those modes, the best they can do,
+    floor at 0.07%. The splines floor at 0.31%.
+  - **Leave-one-out:** with each interior table left out in turn (6 training tables, up to 6
+    modes), the floor stays at 0.06–0.38%.
+  - **Linear in T** between the two neighbouring tables, with no modes, gives 0.05–0.33%.
+    OpenMC's nearest table gives 5–7%.
+  - **So the floor is the tables, not the modes.** S(α,β) is tabulated at discrete temperatures,
+    and any method that interpolates between tables 50 K apart is limited to about 0.1–0.4%.
+  - **Possible fix:** LEAPR can generate tables at any temperature from the phonon spectrum, and
+    its input ships with the evaluation (`tsl-HinH2O.leapr`). A finer table set would show whether
+    the floor drops.
+- **Verdict.** The thermal kernels add 2–5 modes per thermal term, the same as their cross
+  sections. They share the cross-section modes' temperature splines, but a separable term carries
+  a kernel row block per mode. H in H₂O is limited to its data's 0.1–0.4%. The study can accept
+  that floor and treat 2–3 modes as matching the data, or fix it with a LEAPR table set at finer
+  temperatures.
+- **Limits.**
+  - These are emission rates on a fixed spectrum, not fluxes. M6 checks the solve.
+  - The hydrogen kernel is isotropic, as the code is (study 09, decision 016's deferral).
+  - The upscatter check is per whole case, not per band.
+  - Fixing the free-gas top moves a sliver between free gas and target at rest at lower
+    temperatures.
 
 ## Decision
 
