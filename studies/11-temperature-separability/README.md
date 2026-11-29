@@ -1,6 +1,6 @@
 # Study 11: temperature separability of the operator
 
-Status: in progress (M1 to M6 done; M7, the close, next). The setup is
+Status: closed ([decision 017](../../docs/decisions/017-phase-3-close.md)). The setup is
 [decision 016](../../docs/decisions/016-phase-3-setup.md).
 
 ## Question
@@ -429,4 +429,19 @@ ZEROG_BUILD_WORKERS=8 pixi run python -u solver.py uo2-profile   # also profile-
 
 ## Decision
 
-Pending (decision 017).
+[Decision 017](../../docs/decisions/017-phase-3-close.md): **go.** Phase 3 closes and Phase 4
+uses the per-nuclide separable form.
+
+- Every nuclide needs at most 5 curve modes, and each free-gas kernel 2–5 more. The term count
+  doesn't grow with zones, so the kill criterion does not trigger.
+- The solver check passes for the PWR pins. The SFR traverse passes once every gated nuclide gets
+  modes. M3's material criterion undercounted Pu242.
+- DEIM isn't needed. H in H₂O is limited to 0.1–0.4% by its tables' 50 K spacing.
+- Two things move on:
+  - The collapse's cost against a spatial solve can only be measured in 2D or 3D (Phase 6).
+  - Folding each nuclide's modes before the kernel, so the march runs over (cell, nuclide)
+    pairs, is for Phase 4.
+- **Data kept.** The NJOY work directories were removed as the build went. The fine library
+  (`~/data/endfb80-fine/`, 3.7 GB) and the ENDF-6 sources (`~/data/endfb80-endf/`, 1.7 GB) stay
+  for `tests/data/test_fine_library.py` and for rerunning this study. `results/` (18 MB) is
+  gitignored.
