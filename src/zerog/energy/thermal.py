@@ -563,6 +563,8 @@ def build_thermal(terms, energy, kernels, du=None, cache=None, workers=None):
     lost = kernels.lost.copy()
     values = []
     offset = 0
+    # Rows that terms share in kernels (build_inelastic) stay shared where thermal leaves them be.
+    kept = {}
     for t in range(n_terms):
         both = None
         if terms[t] is not None:
@@ -575,6 +577,7 @@ def build_thermal(terms, energy, kernels, du=None, cache=None, workers=None):
             starts[t, j] = offset
             a, b = kernels.first[t, j], kernels.last[t, j]
             piece = kernels.values[kernels.starts[t, j] : kernels.starts[t, j] + b - a]
+            mixed_hat = False
             if rows[t] is not None:
                 thermal, thermal_lost = rows[t]
                 c, d = thermal.first[j], thermal.last[j]
@@ -595,6 +598,13 @@ def build_thermal(terms, energy, kernels, du=None, cache=None, workers=None):
                     first[t, j], last[t, j] = lo, hi
                     piece = mixed
                     lost[t, j] = (1.0 - w) * lost[t, j] + w * thermal_lost[j]
+                    mixed_hat = True
+            if not mixed_hat and b > a:
+                source = (int(kernels.starts[t, j]), int(b - a))
+                if source in kept:
+                    starts[t, j] = kept[source]
+                    continue
+                kept[source] = offset
             values.append(piece)
             offset += piece.shape[0]
         if terms[t] is not None:

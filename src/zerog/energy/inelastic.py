@@ -1566,6 +1566,17 @@ def _term_inputs(name, temperature, awr, coarse):
     )
 
 
+def _same_rows(term_a, inputs_a, term_b, inputs_b):
+    """Whether two terms' rows are the same: one nuclide (so one set of laws and yields) with the
+    same hat integrals and centroids of every reaction."""
+    return (
+        term_a[0] == term_b[0]
+        and term_a[2] == term_b[2]
+        and np.array_equal(inputs_a.integrals, inputs_b.integrals)
+        and np.array_equal(inputs_a.centroids, inputs_b.centroids)
+    )
+
+
 def _assemble_rows(n, results):
     """SparseRows and lost from (hats, (first, last, values, lost)) shares covering a term."""
     lost = np.zeros(n)
@@ -1764,20 +1775,36 @@ def build_inelastic(
     du = point_spacing(coarse) if du is None else du
     present = [t for t, term in enumerate(terms) if term is not None]
     inputs = [_term_inputs(terms[t][0], terms[t][1], terms[t][2], coarse) for t in present]
-    built = dict(zip(present, _build_rows(inputs, coarse, du, n_cosine, workers), strict=True))
+    # A nuclide's rows depend on its labels only through each hat's reaction mix, which is the
+    # same at every label above the broadened range: such terms share one set of rows (their
+    # offsets point at the same values), built once.
+    same, unique = {}, []
+    for i, t in enumerate(present):
+        same[t] = t
+        for s in unique:
+            if _same_rows(terms[s], inputs[present.index(s)], terms[t], inputs[i]):
+                same[t] = s
+                break
+        if same[t] == t:
+            unique.append(t)
+    rows_of = _build_rows([inputs[present.index(t)] for t in unique], coarse, du, n_cosine, workers)
+    built = dict(zip(unique, rows_of, strict=True))
+    placed = {}
     for t, term in enumerate(terms):
         if term is None:
             starts[t] = offset
             continue
-        rows, lost[t] = built[t]
+        rows, lost[t] = built[same[t]]
         term_inputs = inputs[present.index(t)]
         table_energy, curve = term_inputs.table_energy, term_inputs.emission
         emission[t] = np.interp(energy[::-1], table_energy[::-1], curve[::-1])[::-1]
-        starts[t] = rows.starts + offset
+        if same[t] not in placed:
+            placed[same[t]] = offset
+            values.append(rows.values)
+            offset += rows.values.shape[0]
+        starts[t] = rows.starts + placed[same[t]]
         first[t] = rows.first
         last[t] = rows.last
-        values.append(rows.values)
-        offset += rows.values.shape[0]
     return InelasticKernels(
         coarse=coarse,
         coarse_index=index,

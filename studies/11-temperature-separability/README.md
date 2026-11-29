@@ -1,6 +1,6 @@
 # Study 11: temperature separability of the operator
 
-Status: in progress (M1 to M5 done; M6 next). The setup is
+Status: in progress (M1 to M6 done; M7, the close, next). The setup is
 [decision 016](../../docs/decisions/016-phase-3-setup.md).
 
 ## Question
@@ -322,6 +322,110 @@ reviewed by `physics-reviewer` and then gated by band).
   - The upscatter check is per whole case, not per band.
   - Fixing the free-gas top moves a sliver between free gas and target at rest at lower
     temperatures.
+
+**M6: the solver check** (`scripts/solver.py`, `results/solver-<case>.{log,json}`; the separable
+path is `zerog.energy.separable` with `build_problem(separable=..., thermal_top=..., grid=...)`).
+
+```bash
+cd studies/11-temperature-separability/scripts
+ZEROG_BUILD_WORKERS=8 pixi run python -u solver.py uo2-profile   # also profile-10, sfr-gradient
+```
+
+- **The separable path.** Each separable nuclide becomes a base term at its reference label
+  plus pseudo-terms with densities N·aᵣ(T), which may be negative:
+  - **curve modes "m"** (M2's stacked SVD): total = Δσₑₗ + Δσ꜀ + Δσ_f, so reactions other than
+    these stay with the base term, which also keeps the inelastic rows, ν, χ and the angle
+    tables. Elastic is emitted at rest above the free-gas top. Fission production is the base's
+    times Δσ_f/σ_f,ref. `build_problem` warns if the other reactions change by more than 1e-4 of
+    the total over the range;
+  - **"e" entries**: each curve mode's Δσₑₗ below the top, emitted through the base's free-gas
+    rows per neutron;
+  - **kernel modes "t"** (M5): an SVD of (H_T/H_ref)(R_T − R_ref) over T, the lost column
+    included and weighted by H_ref per hat, emitted from the base's thermal emission curve. Their
+    rows sum to zero, so they conserve neutrons by construction.
+  - The free-gas top is fixed at 400 kT of the training range's top (`thermal_top`,
+    `fixed_top_spec`), so every label's kernel has one shape. That also applies to the full
+    path it is checked against, which therefore differs from OpenMC's own top, 400 kT at each
+    nuclide's temperature. An OpenMC twin of these cases would need the same fixed top.
+  - With every mode kept, the separable problem reproduces the full path at a training label to
+    round-off (`tests/energy/test_separable_terms.py`): removal, scatter and k to 1e-9, and an
+    O16 free-gas flux to 1e-8.
+  - The physics review found two bugs, both fixed before these runs: the free-gas top drifted by
+    one rounding step between labels, and removal and emission didn't balance for the kernel
+    modes. A re-review found Legendre orders (P_L slabs) unsupported for signed modes; they are
+    now refused.
+- **Cases** (fine library, study 10's settings: 1% grid, Legendre windows (8, 1.0), isotropic
+  cylinder or S16 slab). Modes are M3's material counts and M5's free-gas counts: PWR U235 1 + 4,
+  U238 5 + 4 and O16 2 + 5 (curve + kernel), over 300–1500 K with 900 K the reference; SFR U238
+  3, Pu239 1 and Pu240 1 over 600–2000 K with 1200 K the reference, and the other SFR nuclides
+  none.
+  - **uo2-profile:** study 10's pin at 1200, 900 and 600 K (training labels).
+  - **profile-10:** ten equal-area rings, 1375 to 675 K, a parabola in radius, at held-out
+    labels only.
+  - **sfr-gradient:** study 10's SFR traverse with the core in five zones from 1825 to 825 K
+    (held out), the blanket's fuel at 875 K and sodium and steel at 900 K.
+  - **Variants:** separable (the counts above); more (PWR 2m + 1 curve and 2t kernel modes, SFR
+    m + 2 for every nuclide); at-reference (separable curves, every free-gas kernel at 900 K).
+  - **Gate:** decision 014's, the worst per-cell capture or fission rate over nuclide-cell pairs
+    with at least 0.1% of the cell's absorption, against the full path, with Δk.
+- **The reference's inelastic rows.** Each (nuclide, label) term carries its own inelastic rows,
+  about 1.7 GB per fuel label on the PWR grid, and the build peaks near four times that. Ten
+  rings' full path did not fit in 31 GB (killed at 31.5 GB). Rows can't be shared exactly across
+  labels either: U238's MT 5 and U235's MT 51 (from 77 eV) are broadened, and every label has
+  its own reconstructed grid. So profile-10's and sfr-gradient's full paths take each fuel
+  nuclide's inelastic rows at the separable reference label, as the separable path does, and
+  `build_inelastic` builds identical rows once and shares them. Those two cases check the curves
+  and thermal kernels at held-out temperatures. uo2-profile keeps per-label rows, so it also
+  includes what fixing them costs.
+- **Results:**
+
+| Case | Variant | Δk (pcm) | **Worst gated rate** | Where | Terms | (cell, term) pairs | Build, solve (s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| uo2-profile | full | | | | 11 | 22 | 541, 241 |
+| | separable | +0.1 | **6.0e-5** | U235 capture, cell 0 | 34 | 136 | 540, 350 |
+| | more | −0.1 | 1.5e-5 | U238 capture, cell 1 | 69 | 274 | 555, 523 |
+| | at-reference | +3.5 | 9.6e-4 | U238 capture, cell 4 | 21 | 82 | 280, 319 |
+| profile-10 | full (shared inelastic) | | | | 33 | 37 | 386, 597 |
+| | separable | +0.3 | **1.1e-4** | U235 capture, cell 0 | 34 | 354 | 542, 891 |
+| | more | +0.1 | 3.7e-5 | U238 capture, cell 1 | 69 | 737 | 533, 1403 |
+| | at-reference | +2.2 | 8.8e-4 | U238 capture, cell 9 | 21 | 209 | 267, 806 |
+| sfr-gradient | full (shared inelastic) | | | | 47 | 500 | 359, 9133 |
+| | separable | −0.4 | **1.8e-3** | Pu242 capture, cell 28 | 17 | 710 | 310, 11574 |
+| | more | −0.0 | 2.0e-5 | Pu242 capture, cell 28 | 33 | 1310 | 319, 27118 |
+
+- **The PWR pins pass.** At M3's and M5's counts, k is within 0.3 pcm and every gated rate
+  within 1.1e-4, at training labels (uo2-profile) and held-out ones (profile-10). The splines
+  hold between training points, and the truncation's share is small: about twice the modes
+  takes the worst rate to 1.5–3.7e-5.
+- **The free-gas kernel modes matter.** With every kernel at 900 K, the worst rate is 8.8–9.6e-4,
+  just inside the gate, and k is off by 2–4 pcm. M5's modes cut that by a factor of 8 to 16.
+- **The SFR misses the gate at M3's counts, but the method doesn't.** k is within 0.4 pcm, but
+  Pu242's capture in the coldest core zone (825 K, the farthest from 1200 K) is 0.18% off. M3
+  gave Pu242 no modes, because its Doppler change was below 0.1% of the homogenized core's
+  rate, but the gate measures each nuclide's own rate in each cell. With two more modes per
+  nuclide the worst rate falls to 2.0e-5. **So M3's material criterion undercounts minor
+  nuclides against a per-nuclide gate.** M3's allotment should be per nuclide rate, as the gate
+  is, or give each gated nuclide at least one mode. That costs a few terms (SFR: 17 to at most
+  26), not growth with zones.
+- **The march cost follows (cell, term) pairs.** The separable path runs over 6 to 10 times the
+  full path's pairs in the pins and 1.4 times in the SFR, and the solve costs 1.3 to 1.5 times as
+  much (3 times for SFR "more"). M3's
+  folding, one effective σₛ per (cell, nuclide) before the kernel, would bring the pairs back to
+  today's count, since every nuclide's modes share its kernel above the thermal range. It is
+  not implemented.
+- **Memory.** Peaks were 21.9 GB (uo2-profile), 31.4 GB (profile-10) and 29.5 GB (sfr-gradient),
+  mostly inelastic rows, so cases run one at a time.
+- **Limits.**
+  - The kernel modes use the base term's H_ref per hat and the solver's actual flux within a hat,
+    which is exact only where σ_T/σ_ref and the flux are flat across the hat. This matters most
+    under U238's 6.7, 20.9 and 36.7 eV resonances, below the 52 eV top. The pins' 1.1e-4 bounds
+    its effect here, but no exactness test covers it (the test uses O16).
+  - Hats are sized on the hottest label's kT, so the coldest label's narrower kernel gets about
+    2 hats per width instead of 5.
+  - Separable nuclides sit at library labels; an arbitrary T needs the label set to hold it.
+  - No probability tables, no S(α,β) nuclides, and no Legendre orders on the separable path.
+  - One fission factor scales every chance-fission component.
+  - The separable and full paths share the fixed free-gas top, so neither is OpenMC's setup.
 
 ## Decision
 

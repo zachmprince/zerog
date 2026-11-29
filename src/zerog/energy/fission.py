@@ -269,6 +269,11 @@ class FissionKernels:
 def build_fission(terms, energy, coarse, top, du=None):
     """FissionKernels for terms given as (name, temperature label), or None for no fission.
 
+    A term given as (name, label, factor) has its production rates multiplied by factor (on
+    energy), with the same spectra: a temperature mode's (zerog.energy.separable). One factor
+    scales every component, partial fission chances included, so each chance's share of fission
+    is taken as independent of temperature.
+
     top is OpenMC's data::energy_max (data_top over every nuclide in the problem). Every chi node
     (fission_nodes, with the same top as cap) must be a node of energy, and coarse must be the
     inelastic transfer grid.
@@ -287,7 +292,8 @@ def build_fission(terms, energy, coarse, top, du=None):
     for t, entry in enumerate(terms):
         if entry is None:
             continue
-        for table_energy, curve, spectrum in fission_components(*entry):
+        factor = entry[2] if len(entry) > 2 else None
+        for table_energy, curve, spectrum in fission_components(*entry[:2]):
             nodes, flat = chi_nodes(spectrum, energy[0], energy[-1], top)
             nodes = _snap(nodes, energy)
             at = 0.5 * (nodes[:-1] + nodes[1:]) if flat else nodes
@@ -306,7 +312,8 @@ def build_fission(terms, energy, coarse, top, du=None):
             node_energy.extend(nodes.tolist())
             node_start.append(len(node_energy))
             row_start.append(len(rows))
-            production.append(interpolate(energy, table_energy, curve))
+            rate = interpolate(energy, table_energy, curve)
+            production.append(rate if factor is None else rate * factor)
     n = energy.shape[0]
     return FissionKernels(
         coarse=coarse,
